@@ -1,5 +1,14 @@
 import React, { useMemo, useState } from 'react';
 import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import {
   ArrowUpDown,
   Download,
   Home,
@@ -29,6 +38,14 @@ interface SessionsViewProps {
 }
 
 type SortField = 'date' | 'duration' | 'kwh' | 'cost';
+type RangePreset = '7d' | '30d' | 'month' | 'all' | 'custom';
+
+function toDateInputValue(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
 
 export const SessionsView: React.FC<SessionsViewProps> = ({
   sessions,
@@ -44,6 +61,36 @@ export const SessionsView: React.FC<SessionsViewProps> = ({
   const [locationFilter, setLocationFilter] = useState<'all' | 'home' | 'away'>('all');
   const [sortBy, setSortBy] = useState<SortField>('date');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
+  const [chartMetric, setChartMetric] = useState<'cost' | 'kwh'>('cost');
+
+  const todayStr = useMemo(() => toDateInputValue(new Date('2026-12-22T12:00:00')), []);
+  const monthStartStr = useMemo(() => `${todayStr.slice(0, 7)}-01`, [todayStr]);
+
+  const [rangePreset, setRangePreset] = useState<RangePreset>('month');
+  const [fromDate, setFromDate] = useState<string>(monthStartStr);
+  const [toDate, setToDate] = useState<string>(todayStr);
+
+  const applyPreset = (preset: RangePreset) => {
+    setRangePreset(preset);
+    const end = new Date('2026-12-22T12:00:00');
+    if (preset === '7d') {
+      const start = new Date(end);
+      start.setDate(start.getDate() - 6);
+      setFromDate(toDateInputValue(start));
+      setToDate(toDateInputValue(end));
+    } else if (preset === '30d') {
+      const start = new Date(end);
+      start.setDate(start.getDate() - 29);
+      setFromDate(toDateInputValue(start));
+      setToDate(toDateInputValue(end));
+    } else if (preset === 'month') {
+      setFromDate(monthStartStr);
+      setToDate(toDateInputValue(end));
+    } else if (preset === 'all') {
+      setFromDate('');
+      setToDate('');
+    }
+  };
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -52,6 +99,9 @@ export const SessionsView: React.FC<SessionsViewProps> = ({
         if (vehicleFilter !== 'all' && s.vehicleId !== vehicleFilter) return false;
         if (locationFilter === 'home' && !s.atHome) return false;
         if (locationFilter === 'away' && s.atHome) return false;
+        const sessionDay = s.startTime.slice(0, 10);
+        if (fromDate && sessionDay < fromDate) return false;
+        if (toDate && sessionDay > toDate) return false;
         if (!q) return true;
         return (
           s.vehicleName.toLowerCase().includes(q) ||
@@ -74,7 +124,50 @@ export const SessionsView: React.FC<SessionsViewProps> = ({
             return (new Date(a.startTime).getTime() - new Date(b.startTime).getTime()) * mult;
         }
       });
-  }, [sessions, vehicleFilter, locationFilter, query, sortBy, sortDir]);
+  }, [sessions, vehicleFilter, locationFilter, fromDate, toDate, query, sortBy, sortDir]);
+
+  const dailyChartData = useMemo(() => {
+    const map = new Map<string, { day: string; label: string; cost: number; kwh: number; count: number }>();
+
+    // Seed continuous range when <= 45 days so empty days show neatly
+    if (fromDate && toDate) {
+      const start = new Date(`${fromDate}T00:00:00`);
+      const end = new Date(`${toDate}T00:00:00`);
+      const spanDays = Math.round((end.getTime() - start.getTime()) / 86_400_000);
+      if (spanDays >= 0 && spanDays <= 45) {
+        for (let i = 0; i <= spanDays; i++) {
+          const d = new Date(start);
+          d.setDate(start.getDate() + i);
+          const key = toDateInputValue(d);
+          map.set(key, {
+            day: key,
+            label: d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }),
+            cost: 0,
+            kwh: 0,
+            count: 0,
+          });
+        }
+      }
+    }
+
+    for (const s of filtered) {
+      const key = s.startTime.slice(0, 10);
+      const d = new Date(`${key}T00:00:00`);
+      const cur = map.get(key) || {
+        day: key,
+        label: d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }),
+        cost: 0,
+        kwh: 0,
+        count: 0,
+      };
+      cur.cost = Number((cur.cost + s.totalCost).toFixed(2));
+      cur.kwh = Number((cur.kwh + s.kwhAdded).toFixed(1));
+      cur.count += 1;
+      map.set(key, cur);
+    }
+
+    return Array.from(map.values()).sort((a, b) => a.day.localeCompare(b.day));
+  }, [filtered, fromDate, toDate]);
 
   const totals = useMemo(() => {
     const kwh = filtered.reduce((acc, s) => acc + s.kwhAdded, 0);
@@ -112,9 +205,69 @@ export const SessionsView: React.FC<SessionsViewProps> = ({
 
   return (
     <div className="space-y-5">
-      {/* Filter toolbar */}
-      <div className="rounded-xl border border-slate-200 dark:border-[#243041] bg-white dark:bg-[#151C27] p-4 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-3 flex-1 min-w-[260px]">
+      {/* Date Range & Filter Bar */}
+      <div className="rounded-xl border border-slate-200 dark:border-[#243041] bg-white dark:bg-[#151C27] p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex p-1 rounded-lg bg-slate-100 dark:bg-slate-800/80">
+              {([
+                { id: '7d', label: '7D' },
+                { id: '30d', label: '30D' },
+                { id: 'month', label: 'This Month' },
+                { id: 'all', label: 'All' },
+              ] as const).map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => applyPreset(p.id)}
+                  className={`px-3 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    rangePreset === p.id
+                      ? 'bg-white dark:bg-[#151C27] text-slate-900 dark:text-slate-100 shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100'
+                  }`}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <input
+                type="date"
+                value={fromDate}
+                aria-label="Start date"
+                onChange={(e) => {
+                  setRangePreset('custom');
+                  setFromDate(e.target.value);
+                }}
+                className="px-2.5 py-1.5 text-xs font-mono tabular-nums rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200"
+              />
+              <span className="text-xs text-slate-400">to</span>
+              <input
+                type="date"
+                value={toDate}
+                aria-label="End date"
+                onChange={(e) => {
+                  setRangePreset('custom');
+                  setToDate(e.target.value);
+                }}
+                className="px-2.5 py-1.5 text-xs font-mono tabular-nums rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200"
+              />
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleExportCsv}
+            disabled={filtered.length === 0}
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Export CSV
+          </button>
+        </div>
+
+        <div className="pt-3 border-t border-slate-100 dark:border-[#243041] flex flex-wrap items-center gap-3">
           <div className="relative flex-1 min-w-[200px] max-w-xs">
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
@@ -157,48 +310,117 @@ export const SessionsView: React.FC<SessionsViewProps> = ({
             ))}
           </div>
         </div>
-
-        <button
-          type="button"
-          onClick={handleExportCsv}
-          disabled={filtered.length === 0}
-          className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
-        >
-          <Download className="w-3.5 h-3.5" />
-          Export CSV
-        </button>
       </div>
 
-      {/* Filtered Summary Line */}
-      <div className="flex flex-wrap items-center gap-x-6 gap-y-1 px-1 text-xs text-slate-600 dark:text-slate-400 tabular-nums">
-        <span>
-          <strong className="text-slate-900 dark:text-slate-100 font-semibold">
-            {totals.count}
-          </strong>{' '}
-          sessions
-        </span>
-        <span aria-hidden="true">·</span>
-        <span>
-          <strong className="font-mono text-slate-900 dark:text-slate-100 font-semibold">
-            {formatDuration(totals.mins)}
-          </strong>{' '}
-          total duration
-        </span>
-        <span aria-hidden="true">·</span>
-        <span>
-          <strong className="font-mono text-slate-900 dark:text-slate-100 font-semibold">
-            {totals.kwh.toFixed(1)} kWh
-          </strong>{' '}
-          estimated
-        </span>
-        <span aria-hidden="true">·</span>
-        <span>
-          <strong className="font-mono text-slate-900 dark:text-slate-100 font-semibold">
-            {formatCurrency(totals.cost, tariffs.currencySymbol)}
-          </strong>{' '}
-          total cost
-        </span>
-      </div>
+      {/* Daily Graph Card */}
+      <section className="rounded-xl border border-slate-200 dark:border-[#243041] bg-white dark:bg-[#151C27] p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+          <div className="flex flex-wrap items-baseline gap-x-5 gap-y-1 text-xs text-slate-600 dark:text-slate-400 tabular-nums">
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              {chartMetric === 'cost' ? 'Daily charging cost' : 'Daily estimated energy'}
+            </h3>
+            <span>
+              <strong className="text-slate-900 dark:text-slate-100">{totals.count}</strong> sessions
+            </span>
+            <span>
+              <strong className="font-mono text-slate-900 dark:text-slate-100">
+                {totals.kwh.toFixed(1)} kWh
+              </strong>
+            </span>
+            <span>
+              <strong className="font-mono text-slate-900 dark:text-slate-100">
+                {formatCurrency(totals.cost, tariffs.currencySymbol)}
+              </strong>
+            </span>
+          </div>
+
+          <div className="inline-flex p-1 rounded-lg bg-slate-100 dark:bg-slate-800/80">
+            <button
+              type="button"
+              onClick={() => setChartMetric('cost')}
+              className={`px-3 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                chartMetric === 'cost'
+                  ? 'bg-white dark:bg-[#151C27] text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              Cost ({tariffs.currencySymbol})
+            </button>
+            <button
+              type="button"
+              onClick={() => setChartMetric('kwh')}
+              className={`px-3 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                chartMetric === 'kwh'
+                  ? 'bg-white dark:bg-[#151C27] text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              Energy (kWh)
+            </button>
+          </div>
+        </div>
+
+        <div className="h-52 w-full">
+          {dailyChartData.length === 0 ? (
+            <div className="h-full flex items-center justify-center text-xs text-slate-500">
+              No charging data in selected date range.
+            </div>
+          ) : (
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={dailyChartData} margin={{ top: 6, right: 8, left: -12, bottom: 0 }}>
+                <CartesianGrid
+                  strokeDasharray="3 3"
+                  vertical={false}
+                  stroke="currentColor"
+                  className="text-slate-200/70 dark:text-slate-800"
+                />
+                <XAxis
+                  dataKey="label"
+                  tickLine={false}
+                  axisLine={false}
+                  tick={{ fontSize: 11, fill: '#64748B' }}
+                />
+                <YAxis
+                  tickLine={false}
+                  axisLine={false}
+                  tick={{ fontSize: 11, fill: '#64748B' }}
+                  tickFormatter={(v) =>
+                    chartMetric === 'cost'
+                      ? `${tariffs.currencySymbol}${Number(v).toFixed(0)}`
+                      : `${v}`
+                  }
+                />
+                <Tooltip
+                  cursor={{ fill: 'rgba(148, 163, 184, 0.12)' }}
+                  content={({ active, payload }) => {
+                    if (!active || !payload?.length) return null;
+                    const row = payload[0].payload;
+                    return (
+                      <div className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 shadow-md text-xs tabular-nums">
+                        <div className="font-semibold text-slate-900 dark:text-slate-100">
+                          {row.label}
+                        </div>
+                        <div className="font-mono text-slate-600 dark:text-slate-300 mt-0.5">
+                          {formatCurrency(row.cost, tariffs.currencySymbol)} · {row.kwh.toFixed(1)} kWh
+                        </div>
+                        <div className="text-[11px] text-slate-500">
+                          {row.count} session{row.count === 1 ? '' : 's'}
+                        </div>
+                      </div>
+                    );
+                  }}
+                />
+                <Bar
+                  dataKey={chartMetric}
+                  fill={chartMetric === 'cost' ? '#0284C7' : '#16A34A'}
+                  radius={[3, 3, 0, 0]}
+                  maxBarSize={32}
+                />
+              </BarChart>
+            </ResponsiveContainer>
+          )}
+        </div>
+      </section>
 
       {/* Split Layout: Table + Optional Detail Drawer */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
@@ -213,8 +435,7 @@ export const SessionsView: React.FC<SessionsViewProps> = ({
                 No matching charging sessions
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                Try clearing your filters or trigger a vehicle status change to "charging" on the
-                Overview screen.
+                Try widening your date range or clearing filters.
               </p>
             </div>
           ) : (
@@ -364,7 +585,6 @@ export const SessionsView: React.FC<SessionsViewProps> = ({
               </div>
             </div>
 
-            {/* Time-of-Day Cost Breakdown */}
             <div>
               <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100 mb-3">
                 Time-of-day tariff split
@@ -425,7 +645,6 @@ export const SessionsView: React.FC<SessionsViewProps> = ({
               </div>
             </div>
 
-            {/* State Transition Log */}
             <div>
               <h4 className="text-xs font-semibold text-slate-900 dark:text-slate-100 mb-2.5">
                 State transition log

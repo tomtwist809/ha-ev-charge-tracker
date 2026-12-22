@@ -211,7 +211,7 @@ export const IntegrationView: React.FC<IntegrationViewProps> = ({
           className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
         >
           <Download className="w-4 h-4" />
-          {downloading ? 'Packaging zip...' : 'Download component v1.2.0 (.zip)'}
+          {downloading ? 'Packaging zip...' : 'Download component v1.3.0 (.zip)'}
         </button>
 
         <label className="w-full inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400 cursor-pointer select-none pt-1 border-t border-slate-100 dark:border-[#243041]">

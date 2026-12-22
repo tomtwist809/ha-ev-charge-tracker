@@ -9,7 +9,7 @@ export interface GeneratedFile {
 }
 
 export interface GeneratorOptions {
-  /** Whether to pre-seed the preview vehicles into const.py. Defaults to false so HA starts blank and prompts the user for their own car names. */
+  /** Whether to pre-seed preview vehicles into const.py. Defaults to false so HA prompts the user. */
   includePreviewVehicles?: boolean;
 }
 
@@ -23,10 +23,6 @@ export function slugify(input: string): string {
   );
 }
 
-/**
- * Optional native Home Assistant helpers the custom component can bind to directly
- * (instead of forcing Lovelace YAML dashboards or configuration.yaml edits).
- */
 export function buildNativeHelpersList(config: AppConfig): NativeHelperDefinition[] {
   const p = slugify(config.helperPrefix || 'ev_charge');
   const helpers: NativeHelperDefinition[] = [
@@ -125,7 +121,7 @@ export function generateIntegrationFiles(
   const panelPath = 'ev-charge-tracker';
   const panelTitle = config.panelTitle || 'EV Charging';
   const panelIcon = config.panelIcon || 'mdi:car-electric';
-  const version = '1.2.0';
+  const version = '1.3.0';
 
   const pyBool = (b: boolean) => (b ? 'True' : 'False');
   const vehiclesSource = includePreviewVehicles ? config.vehicles : [];
@@ -135,6 +131,8 @@ export function generateIntegrationFiles(
       id: v.id,
       name: v.name,
       enabled: v.enabled,
+      body_style: v.bodyStyle || 'sedan',
+      image_url: '',
       battery_capacity_kwh: v.batteryCapacityKwh,
       charging_efficiency_pct: v.chargingEfficiencyPct,
       charging_state_entity: v.chargingStateEntity,
@@ -159,7 +157,6 @@ export function generateIntegrationFiles(
       id: w.id,
       name: w.name,
       slug: slugify(w.name),
-      tier: w.tier,
       start_time: w.startTime,
       end_time: w.endTime,
       price_per_kwh: w.pricePerKwh,
@@ -230,19 +227,10 @@ DEFAULT_TARIFFS = {
     "windows": ${safeWindowsPy},
 }
 
-# Intentionally empty by default — vehicles and their Home Assistant entities
-# are created dynamically once you enter your car name(s).
 DEFAULT_VEHICLES = ${safeVehiclesPy}
 `;
 
-  const initPy = `"""EV Charge Tracker custom component with dynamic vehicles & interactive side panel.
-
-Zero Lovelace YAML and zero configuration.yaml edits required:
-1. Drop custom_components/ev_charge_tracker/ into /config/custom_components/.
-2. Restart Home Assistant.
-3. Add "EV Charge Tracker" via Settings -> Devices & Services -> Add Integration.
-4. Add/remove your own cars and edit tariffs directly inside the sidebar panel.
-"""
+  const initPy = `"""EV Charge Tracker custom component with dynamic vehicles & interactive side panel."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -271,7 +259,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     _register_websocket_commands(hass)
 
-    # Register static path and custom sidebar Web Component (no Lovelace needed).
     www_dir = Path(__file__).parent / "www"
     await hass.http.async_register_static_paths(
         [StaticPathConfig(STATIC_URL_PATH, str(www_dir), cache_headers=False)]
@@ -413,12 +400,7 @@ def _register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_delete_session)
 `;
 
-  const coordinatorPy = `"""State-based EV charging session engine with dynamic vehicles & TOU splitting.
-
-Monitors each user-added vehicle's charging status entity and triggers strictly
-when its state matches the configured trigger string(s) (default: "charging").
-Never depends on power/wattage sensors.
-"""
+  const coordinatorPy = `"""State-based EV charging session engine with dynamic vehicles & TOU splitting."""
 from __future__ import annotations
 
 from datetime import datetime, timedelta
@@ -454,7 +436,6 @@ def slugify_id(text: str) -> str:
 
 
 def haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> int:
-    """Return distance in meters between two WGS84 coordinates."""
     r = 6_371_000.0
     p1, p2 = math.radians(lat1), math.radians(lat2)
     dp = math.radians(lat2 - lat1)
@@ -477,7 +458,7 @@ def window_matches(
     day_pattern: str,
     custom_days: list[int],
 ) -> bool:
-    dow = now.weekday()  # Mon=0 .. Sun=6
+    dow = now.weekday()
     is_weekend = dow >= 5
     if day_pattern == "weekdays" and is_weekend:
         return False
@@ -514,7 +495,6 @@ class EVChargeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._add_binary_sensors_cb: Callable[[list[Any]], None] | None = None
         self._registered_vehicle_ids: set[str] = set()
 
-        # Start from config_flow initial cars if provided, otherwise empty until user adds cars.
         initial_vehicles = list(entry.data.get("vehicles", DEFAULT_VEHICLES))
         self.vehicles: list[dict[str, Any]] = initial_vehicles
         self.home_zone: dict[str, Any] = dict(DEFAULT_HOME_ZONE)
@@ -523,7 +503,6 @@ class EVChargeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.sessions: list[dict[str, Any]] = []
 
     def register_binary_sensor_adder(self, adder: Callable[[list[Any]], None]) -> None:
-        """Store platform callback so added cars immediately create HA entities."""
         self._add_binary_sensors_cb = adder
 
     def mark_vehicle_entities_registered(self, vehicle_id: str) -> None:
@@ -571,10 +550,16 @@ class EVChargeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if not triggers:
             triggers = ["charging"]
 
+        body_style = str(raw.get("body_style", "sedan")).lower()
+        if body_style not in ("sedan", "hatchback", "suv"):
+            body_style = "sedan"
+
         return {
             "id": vid,
             "name": name,
             "enabled": bool(raw.get("enabled", True)),
+            "body_style": body_style,
+            "image_url": str(raw.get("image_url", "")).strip(),
             "battery_capacity_kwh": float(raw.get("battery_capacity_kwh", 75.0)),
             "charging_efficiency_pct": float(raw.get("charging_efficiency_pct", 90.0)),
             "charging_state_entity": str(raw.get("charging_state_entity", "")).strip(),
@@ -590,7 +575,6 @@ class EVChargeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.vehicles.append(vehicle)
         self._resubscribe()
 
-        # Dynamically create its Home Assistant binary_sensor entities right away.
         if self._add_binary_sensors_cb and vehicle["id"] not in self._registered_vehicle_ids:
             from .binary_sensor import EVAtHomeBinarySensor, EVChargingBinarySensor
 
@@ -620,7 +604,6 @@ class EVChargeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.active_sessions.pop(vehicle_id, None)
         self._registered_vehicle_ids.discard(vehicle_id)
 
-        # Cleanly remove its entities from Home Assistant's Entity Registry.
         ent_reg = er.async_get(self.hass)
         for suffix in ("charging", "at_home"):
             unique_id = f"{HELPER_PREFIX}_{vehicle_id}_{suffix}"
@@ -733,7 +716,6 @@ class EVChargeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return {
                 "id": "away",
                 "name": "Away / Public Rate",
-                "tier": "peak",
                 "price_per_kwh": home["away_price_per_kwh"],
             }
 
@@ -742,16 +724,9 @@ class EVChargeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if entity_id:
                 price = self._helper_float(entity_id, -1.0)
                 if price >= 0:
-                    tier = (
-                        "super_off_peak" if price <= 0.12
-                        else "off_peak" if price <= 0.20
-                        else "mid_peak" if price <= 0.30
-                        else "peak"
-                    )
                     return {
                         "id": "sensor",
                         "name": entity_id,
-                        "tier": tier,
                         "price_per_kwh": price,
                     }
 
@@ -767,14 +742,12 @@ class EVChargeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return {
                     "id": w["id"],
                     "name": w["name"],
-                    "tier": w.get("tier", "mid_peak"),
                     "price_per_kwh": rate,
                 }
 
         return {
             "id": "fallback",
             "name": "Fallback Rate",
-            "tier": "mid_peak",
             "price_per_kwh": float(self.tariffs.get("fallback_price_per_kwh", 0.25)),
         }
 
@@ -801,7 +774,6 @@ class EVChargeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     {
                         "tariff_id": band["id"],
                         "tariff_name": band["name"],
-                        "tier": band["tier"],
                         "start_time": t.isoformat(),
                         "end_time": t_end.isoformat(),
                         "minutes": 1,
@@ -819,8 +791,29 @@ class EVChargeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         avg_rate = round(total_cost / total_kwh, 3) if total_kwh > 0 else 0.0
         return slices, total_cost, avg_rate
 
-    def _get_soc(self, vehicle: dict[str, Any]) -> float:
-        return self._helper_float(vehicle.get("battery_soc_entity", ""), 0.0)
+    def _get_soc(self, vehicle: dict[str, Any]) -> float | None:
+        soc_entity = vehicle.get("battery_soc_entity", "")
+        if not soc_entity:
+            return None
+        state_obj = self.hass.states.get(soc_entity)
+        if not state_obj:
+            return None
+        try:
+            return float(state_obj.state)
+        except (TypeError, ValueError):
+            return None
+
+    def _get_entity_picture(self, vehicle: dict[str, Any]) -> str:
+        if vehicle.get("image_url"):
+            return str(vehicle["image_url"])
+        for key in ("device_tracker_entity", "battery_soc_entity", "charging_state_entity"):
+            eid = vehicle.get(key)
+            if not eid:
+                continue
+            state_obj = self.hass.states.get(eid)
+            if state_obj and state_obj.attributes.get("entity_picture"):
+                return str(state_obj.attributes["entity_picture"])
+        return ""
 
     @callback
     def _handle_state_change(self, event: Event) -> None:
@@ -847,12 +840,13 @@ class EVChargeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 home_cfg = self._get_effective_home()
                 if not at_home and not home_cfg["track_away_sessions"]:
                     return
+                start_soc = self._get_soc(v)
                 self.active_sessions[vid] = {
                     "id": str(uuid.uuid4())[:8],
                     "vehicle_id": vid,
                     "vehicle_name": v["name"],
                     "start_time": now.isoformat(),
-                    "start_soc": self._get_soc(v),
+                    "start_soc": start_soc if start_soc is not None else 0.0,
                     "at_home": at_home,
                     "home_distance_meters": dist,
                     "trigger_state": new_val,
@@ -871,7 +865,8 @@ class EVChargeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             elif not is_charging and was_active:
                 active = self.active_sessions.pop(vid)
                 start_dt = dt_util.parse_datetime(active["start_time"]) or now
-                end_soc = max(active["start_soc"], self._get_soc(v))
+                raw_end_soc = self._get_soc(v)
+                end_soc = max(active["start_soc"], raw_end_soc if raw_end_soc is not None else active["start_soc"])
                 cap = float(v.get("battery_capacity_kwh", 75.0))
                 eff = max(0.5, float(v.get("charging_efficiency_pct", 90.0)) / 100.0)
                 kwh = round(((end_soc - active["start_soc"]) / 100.0) * cap / eff, 2)
@@ -963,12 +958,14 @@ class EVChargeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for v in self.vehicles:
             raw_state = self._helper_str(v.get("charging_state_entity", ""), "unknown")
             at_home, dist = self.check_vehicle_home(v)
+            soc = self._get_soc(v)
             vehicle_states.append(
                 {
                     **v,
                     "current_state": raw_state,
                     "is_charging": self._is_charging_state(v, raw_state),
-                    "soc": self._get_soc(v),
+                    "soc": soc,
+                    "resolved_image": self._get_entity_picture(v),
                     "at_home": at_home,
                     "distance_meters": dist,
                 }
@@ -985,7 +982,7 @@ class EVChargeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "home_zone": self._get_effective_home(),
             "tariffs": self.tariffs,
             "active_sessions": self.active_sessions,
-            "sessions": self.sessions[:100],
+            "sessions": self.sessions[:250],
         }
 
     async def _async_update_data(self) -> dict[str, Any]:
@@ -1021,6 +1018,8 @@ class EVChargeTrackerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         "id": f"{slugify_id(car_name)}_{str(uuid.uuid4())[:4]}",
                         "name": car_name,
                         "enabled": True,
+                        "body_style": "sedan",
+                        "image_url": "",
                         "battery_capacity_kwh": 75.0,
                         "charging_efficiency_pct": 90.0,
                         "charging_state_entity": "",
@@ -1095,7 +1094,7 @@ class EVCurrentRateSensor(CoordinatorEntity[EVChargeCoordinator], SensorEntity):
     @property
     def extra_state_attributes(self):
         t = self.coordinator.data.get("current_tariff", {})
-        return {"tariff_name": t.get("name"), "tier": t.get("tier")}
+        return {"tariff_name": t.get("name")}
 
 
 class EVMonthlyCostSensor(CoordinatorEntity[EVChargeCoordinator], SensorEntity):
@@ -1145,7 +1144,6 @@ async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
     coordinator: EVChargeCoordinator = hass.data[DOMAIN][entry.entry_id]
-    # Save callback so cars added later from the sidebar panel immediately create entities.
     coordinator.register_binary_sensor_adder(async_add_entities)
 
     entities: list[BinarySensorEntity] = []
@@ -1219,7 +1217,7 @@ class EVAtHomeBinarySensor(CoordinatorEntity[EVChargeCoordinator], BinarySensorE
         return {"distance_meters": dist}
 `;
 
-  const panelJs = `/* EV Charge Tracker v${version} — Interactive Sidebar Panel (No Lovelace Required) */
+  const panelJs = `/* EV Charge Tracker v${version} — Tidy Sidebar Panel with Car Pictures, Battery Prompts & Sessions Graph */
 const CURRENCIES = [
   { code: 'GBP', symbol: '£' },
   { code: 'USD', symbol: '$' },
@@ -1228,6 +1226,48 @@ const CURRENCIES = [
   { code: 'AUD', symbol: 'A$' },
   { code: 'NOK', symbol: 'kr' },
 ];
+
+function carSilhouetteSvg(style, charging) {
+  const accent = charging ? '#16a34a' : '#0284c7';
+  if (style === 'suv') {
+    return \`<svg viewBox="0 0 240 96" class="car-svg" aria-hidden="true">
+      <ellipse cx="120" cy="84" rx="88" ry="6" fill="currentColor" opacity="0.1"/>
+      <path d="M28 66 L34 45 L58 34 L126 30 L176 42 L206 50 L212 66 Z" fill="currentColor" opacity="0.14" stroke="currentColor" stroke-width="2"/>
+      <path d="M62 37 L124 33 L166 43 L118 46 L52 46 Z" fill="\${accent}" opacity="0.28"/>
+      <circle cx="68" cy="68" r="14" fill="var(--card-background-color,#fff)" stroke="currentColor" stroke-width="3"/>
+      <circle cx="68" cy="68" r="6" fill="currentColor" opacity="0.5"/>
+      <circle cx="176" cy="68" r="14" fill="var(--card-background-color,#fff)" stroke="currentColor" stroke-width="3"/>
+      <circle cx="176" cy="68" r="6" fill="currentColor" opacity="0.5"/>
+    </svg>\`;
+  }
+  if (style === 'hatchback') {
+    return \`<svg viewBox="0 0 240 96" class="car-svg" aria-hidden="true">
+      <ellipse cx="120" cy="84" rx="82" ry="6" fill="currentColor" opacity="0.1"/>
+      <path d="M38 66 L44 43 L68 33 L132 34 L168 45 L202 52 L204 66 Z" fill="currentColor" opacity="0.14" stroke="currentColor" stroke-width="2"/>
+      <path d="M70 37 L128 38 L158 47 L60 47 Z" fill="\${accent}" opacity="0.28"/>
+      <circle cx="72" cy="68" r="13" fill="var(--card-background-color,#fff)" stroke="currentColor" stroke-width="3"/>
+      <circle cx="72" cy="68" r="5" fill="currentColor" opacity="0.5"/>
+      <circle cx="172" cy="68" r="13" fill="var(--card-background-color,#fff)" stroke="currentColor" stroke-width="3"/>
+      <circle cx="172" cy="68" r="5" fill="currentColor" opacity="0.5"/>
+    </svg>\`;
+  }
+  return \`<svg viewBox="0 0 240 96" class="car-svg" aria-hidden="true">
+    <ellipse cx="120" cy="84" rx="90" ry="6" fill="currentColor" opacity="0.1"/>
+    <path d="M24 66 L36 49 L76 34 L138 33 L184 48 L214 54 L216 66 Z" fill="currentColor" opacity="0.14" stroke="currentColor" stroke-width="2"/>
+    <path d="M78 38 L135 37 L170 49 L64 49 Z" fill="\${accent}" opacity="0.28"/>
+    <circle cx="68" cy="68" r="13" fill="var(--card-background-color,#fff)" stroke="currentColor" stroke-width="3"/>
+    <circle cx="68" cy="68" r="5" fill="currentColor" opacity="0.5"/>
+    <circle cx="178" cy="68" r="13" fill="var(--card-background-color,#fff)" stroke="currentColor" stroke-width="3"/>
+    <circle cx="178" cy="68" r="5" fill="currentColor" opacity="0.5"/>
+  </svg>\`;
+}
+
+function toIsoDate(d) {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return \`\${y}-\${m}-\${day}\`;
+}
 
 class EVChargeTrackerPanel extends HTMLElement {
   constructor() {
@@ -1242,14 +1282,20 @@ class EVChargeTrackerPanel extends HTMLElement {
     this._showAddVehicle = false;
     this._notice = '';
     this._confirmRemoveId = null;
-    this._pickerReady = false;
     this._pickerValues = {};
+
+    const today = new Date();
+    const monthStart = new Date(today.getFullYear(), today.getMonth(), 1);
+    this._rangePreset = 'month';
+    this._fromDate = toIsoDate(monthStart);
+    this._toDate = toIsoDate(today);
+    this._sessionVehicleFilter = 'all';
+    this._chartMetric = 'cost';
   }
 
   set hass(hass) {
     const first = !this._hass;
     this._hass = hass;
-    // Keep any mounted native <ha-entity-picker> elements in sync.
     if (this.shadowRoot) {
       this.shadowRoot.querySelectorAll('ha-entity-picker').forEach((el) => {
         el.hass = hass;
@@ -1262,18 +1308,14 @@ class EVChargeTrackerPanel extends HTMLElement {
   }
 
   async _ensurePickerLoaded() {
-    if (customElements.get('ha-entity-picker')) {
-      this._pickerReady = true;
-      return;
-    }
+    if (customElements.get('ha-entity-picker')) return;
     try {
       if (typeof window.loadCardHelpers === 'function') {
         await window.loadCardHelpers();
       }
     } catch {
-      // Ignore loader failure and use built-in searchable fallback
+      // Fallback to built-in searchable datalist
     }
-    this._pickerReady = Boolean(customElements.get('ha-entity-picker'));
     if (this._payload) this._mountPickers();
   }
 
@@ -1316,9 +1358,15 @@ class EVChargeTrackerPanel extends HTMLElement {
       .replace(/"/g, '&quot;');
   }
 
-  _pickerSlot(key, label, domains, value) {
+  _pickerSlot(key, label, domains, value, hint = '', mode = '') {
     this._pickerValues[key] = value || '';
-    return \`<div class="picker-slot" data-picker-key="\${this._esc(key)}" data-picker-label="\${this._esc(label)}" data-picker-domains="\${this._esc(domains.join(','))}" data-picker-value="\${this._esc(value || '')}"></div>\`;
+    const liveState = value && this._hass?.states?.[value]?.state;
+    const liveNote = liveState !== undefined ? \`Current state: "\${liveState}"\` : '';
+    const combinedHint = [hint, liveNote].filter(Boolean).join(' · ');
+    return \`<div class="field-wrap">
+      <div class="picker-slot" data-picker-key="\${this._esc(key)}" data-picker-label="\${this._esc(label)}" data-picker-domains="\${this._esc(domains.join(','))}" data-picker-value="\${this._esc(value || '')}" data-picker-mode="\${this._esc(mode)}"></div>
+      \${combinedHint ? \`<div class="hint" data-hint-for="\${this._esc(key)}">\${this._esc(combinedHint)}</div>\` : \`<div class="hint" data-hint-for="\${this._esc(key)}"></div>\`}
+    </div>\`;
   }
 
   _mountPickers() {
@@ -1334,26 +1382,50 @@ class EVChargeTrackerPanel extends HTMLElement {
         .map((d) => d.trim())
         .filter(Boolean);
       const initial = slot.getAttribute('data-picker-value') || '';
+      const mode = slot.getAttribute('data-picker-mode') || '';
 
-      // 1) Prefer Home Assistant's native <ha-entity-picker>
+      const handlePick = (nextVal) => {
+        this._pickerValues[key] = nextVal || '';
+        const hintEl = sr.querySelector(\`[data-hint-for="\${key}"]\`);
+        const stObj = nextVal ? this._hass?.states?.[nextVal] : null;
+        if (hintEl && stObj) {
+          hintEl.textContent = \`Current state: "\${stObj.state}"\`;
+        }
+        // Smart UX: if user picks a binary_sensor for charging status, auto-set trigger to "on" if still "charging"
+        if (key === 'newVehStatus' || key === 'editVehStatus') {
+          const trigInput = sr.getElementById(key === 'newVehStatus' ? 'newVehTrigger' : 'editVehTrigger');
+          if (trigInput && nextVal && nextVal.startsWith('binary_sensor.') && trigInput.value.trim().toLowerCase() === 'charging') {
+            trigInput.value = 'on';
+            if (hintEl) hintEl.textContent = \`Current state: "\${stObj?.state ?? 'unknown'}" · Trigger updated to "on" for binary sensor\`;
+          }
+        }
+      };
+
       if (customElements.get('ha-entity-picker')) {
         const picker = document.createElement('ha-entity-picker');
         picker.hass = this._hass;
         picker.label = label;
         picker.value = initial;
         picker.includeDomains = domains;
+        if (mode === 'battery') {
+          picker.entityFilter = (stateObj) => {
+            const id = stateObj.entity_id.toLowerCase();
+            const unit = String(stateObj.attributes?.unit_of_measurement || '');
+            const dc = String(stateObj.attributes?.device_class || '');
+            return dc === 'battery' || unit === '%' || id.includes('battery') || id.includes('soc');
+          };
+        }
         picker.allowCustomEntity = true;
         picker.style.display = 'block';
         picker.style.width = '100%';
         picker.addEventListener('value-changed', (ev) => {
           ev.stopPropagation();
-          this._pickerValues[key] = ev.detail?.value || '';
+          handlePick(ev.detail?.value || '');
         });
         slot.appendChild(picker);
         return;
       }
 
-      // 2) Graceful searchable combobox fallback using datalist (never a giant unsearchable select)
       const listId = 'dl_' + key;
       const entities = Object.values(this._hass.states || {})
         .filter((st) => domains.some((d) => st.entity_id.startsWith(d + '.')))
@@ -1366,9 +1438,7 @@ class EVChargeTrackerPanel extends HTMLElement {
       input.setAttribute('list', listId);
       input.placeholder = 'Search by name or entity ID...';
       input.value = initial;
-      input.addEventListener('input', (e) => {
-        this._pickerValues[key] = e.target.value.trim();
-      });
+      input.addEventListener('input', (e) => handlePick(e.target.value.trim()));
       const dl = document.createElement('datalist');
       dl.id = listId;
       for (const ent of entities) {
@@ -1399,6 +1469,75 @@ class EVChargeTrackerPanel extends HTMLElement {
     }
   }
 
+  _renderSessionsChart(filteredSessions, currency) {
+    const map = new Map();
+    if (this._fromDate && this._toDate) {
+      const start = new Date(this._fromDate + 'T00:00:00');
+      const end = new Date(this._toDate + 'T00:00:00');
+      const span = Math.round((end - start) / 86400000);
+      if (span >= 0 && span <= 45) {
+        for (let i = 0; i <= span; i++) {
+          const dt = new Date(start);
+          dt.setDate(start.getDate() + i);
+          const key = toIsoDate(dt);
+          map.set(key, { key, label: dt.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }), cost: 0, kwh: 0, count: 0 });
+        }
+      }
+    }
+    for (const s of filteredSessions) {
+      const key = String(s.start_time || '').slice(0, 10);
+      if (!key) continue;
+      const dt = new Date(key + 'T00:00:00');
+      const cur = map.get(key) || { key, label: dt.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }), cost: 0, kwh: 0, count: 0 };
+      cur.cost += Number(s.total_cost || 0);
+      cur.kwh += Number(s.kwh_added || 0);
+      cur.count += 1;
+      map.set(key, cur);
+    }
+
+    const points = Array.from(map.values()).sort((a, b) => a.key.localeCompare(b.key));
+    if (!points.length) {
+      return '<div class="empty">No charging sessions in this date range.</div>';
+    }
+
+    const metric = this._chartMetric;
+    const maxVal = Math.max(0.5, ...points.map((p) => p[metric]));
+    const W = 760;
+    const H = 190;
+    const padL = 48;
+    const padR = 14;
+    const padT = 14;
+    const padB = 28;
+    const innerW = W - padL - padR;
+    const innerH = H - padT - padB;
+    const step = innerW / points.length;
+    const barW = Math.max(4, Math.min(28, step * 0.68));
+    const fill = metric === 'cost' ? '#0284c7' : '#16a34a';
+    const labelEvery = Math.max(1, Math.ceil(points.length / 8));
+
+    const gridLines = [0, 0.5, 1].map((f) => {
+      const y = padT + innerH - innerH * f;
+      const val = maxVal * f;
+      const txt = metric === 'cost' ? currency + val.toFixed(val < 5 ? 1 : 0) : val.toFixed(0);
+      return \`<line x1="\${padL}" y1="\${y}" x2="\${W - padR}" y2="\${y}" stroke="currentColor" opacity="0.12" stroke-dasharray="3 3" />
+              <text x="\${padL - 8}" y="\${y + 4}" text-anchor="end" font-size="10" fill="currentColor" opacity="0.6" font-family="monospace">\${txt}</text>\`;
+    }).join('');
+
+    const bars = points.map((pt, i) => {
+      const val = pt[metric];
+      const bh = val > 0 ? Math.max(3, (val / maxVal) * innerH) : 0;
+      const x = padL + i * step + (step - barW) / 2;
+      const y = padT + innerH - bh;
+      const tip = \`\${pt.label}: \${currency}\${pt.cost.toFixed(2)} · \${pt.kwh.toFixed(1)} kWh (\${pt.count} session\${pt.count === 1 ? '' : 's'})\`;
+      const xLabel = i % labelEvery === 0 || i === points.length - 1
+        ? \`<text x="\${x + barW / 2}" y="\${H - 8}" text-anchor="middle" font-size="10" fill="currentColor" opacity="0.6">\${pt.label}</text>\`
+        : '';
+      return \`<g><title>\${this._esc(tip)}</title><rect x="\${x}" y="\${y}" width="\${barW}" height="\${bh}" rx="3" fill="\${fill}" opacity="\${val > 0 ? 0.9 : 0}" />\${xLabel}</g>\`;
+    }).join('');
+
+    return \`<svg viewBox="0 0 \${W} \${H}" class="chart-svg" role="img" aria-label="Charging sessions chart">\${gridLines}\${bars}</svg>\`;
+  }
+
   _render() {
     const d = this._payload;
     if (!d) return;
@@ -1419,23 +1558,35 @@ class EVChargeTrackerPanel extends HTMLElement {
 
     let bodyHtml = '';
 
-    // ---------------- OVERVIEW ----------------
+    // ---------------- OVERVIEW (with car pictures!) ----------------
     if (this._tab === 'overview') {
       const vehiclesHtml = d.vehicles.length
-        ? \`<div class="grid">\${d.vehicles
-            .map(
-              (v) => \`
-            <div class="card">
-              <div class="between">
-                <strong>\${this._esc(v.name)}</strong>
-                <span class="\${v.is_charging ? 'green' : 'muted'}">
-                  \${v.is_charging ? 'Charging ("' + this._esc(v.current_state) + '")' : 'Idle ("' + this._esc(v.current_state) + '")'}
-                </span>
-              </div>
-              <div class="meta">Battery \${v.soc}% · \${v.at_home ? 'At ' + this._esc(d.home_zone.label) : 'Away'} (\${v.distance_meters} m)</div>
-              <div class="entity">\${this._esc(v.charging_state_entity || 'No status entity selected')}</div>
-            </div>\`
-            )
+        ? \`<div class="car-grid">\${d.vehicles
+            .map((v) => {
+              const socLabel = v.soc === null || v.soc === undefined ? '—' : \`\${Math.round(v.soc)}%\`;
+              const hasImg = Boolean(v.resolved_image);
+              const mediaHtml = hasImg
+                ? \`<img src="\${this._esc(v.resolved_image)}" alt="\${this._esc(v.name)}" class="car-photo" />\`
+                : carSilhouetteSvg(v.body_style || 'sedan', v.is_charging);
+              return \`
+              <div class="card car-card">
+                <div class="car-media">\${mediaHtml}</div>
+                <div class="car-body">
+                  <div class="between">
+                    <strong style="font-size:15px">\${this._esc(v.name)}</strong>
+                    <span class="\${v.is_charging ? 'green' : 'muted'}">
+                      \${v.is_charging ? 'Charging' : 'Idle'} ("\${this._esc(v.current_state)}")
+                    </span>
+                  </div>
+                  <div class="car-stats">
+                    <div><span class="label">Battery</span><strong>\${socLabel}</strong></div>
+                    <div><span class="label">Location</span><strong>\${v.at_home ? this._esc(d.home_zone.label) : 'Away'}</strong></div>
+                    <div><span class="label">Distance</span><strong>\${v.distance_meters < 1000 ? v.distance_meters + ' m' : (v.distance_meters / 1000).toFixed(1) + ' km'}</strong></div>
+                  </div>
+                  \${v.battery_soc_entity ? '' : \`<button class="text-link" data-fix-veh="\${this._esc(v.id)}">Set battery % entity →</button>\`}
+                </div>
+              </div>\`;
+            })
             .join('')}</div>\`
         : \`<div class="card empty">
             <p><strong>No cars added yet</strong></p>
@@ -1447,17 +1598,34 @@ class EVChargeTrackerPanel extends HTMLElement {
         <div class="kpi-grid">
           <div class="card"><div class="label">Current Rate</div><div class="value">\${this._esc(d.currency)}\${Number(d.current_tariff.price_per_kwh).toFixed(3)}<span class="unit">/kWh</span></div><div class="meta">\${this._esc(d.current_tariff.name)}</div></div>
           <div class="card"><div class="label">Monthly Cost</div><div class="value">\${this._fmtMoney(d.monthly_cost)}</div><div class="meta">\${d.monthly_sessions} sessions</div></div>
-          <div class="card"><div class="label">Monthly Energy</div><div class="value">\${Number(d.monthly_kwh).toFixed(1)}<span class="unit">kWh</span></div><div class="meta">From SoC delta</div></div>
+          <div class="card"><div class="label">Monthly Energy</div><div class="value">\${Number(d.monthly_kwh).toFixed(1)}<span class="unit">kWh</span></div><div class="meta">From battery % delta</div></div>
           <div class="card"><div class="label">Detection</div><div class="value" style="font-size:17px">State-only</div><div class="meta">Ignores energy draw</div></div>
         </div>
         \${vehiclesHtml}
       \`;
     }
 
-    // ---------------- SESSIONS ----------------
+    // ---------------- SESSIONS (Date Selector + Graph!) ----------------
     else if (this._tab === 'sessions') {
-      const rows = d.sessions.length
-        ? d.sessions
+      const filtered = d.sessions.filter((s) => {
+        if (this._sessionVehicleFilter !== 'all' && s.vehicle_id !== this._sessionVehicleFilter) return false;
+        const day = String(s.start_time || '').slice(0, 10);
+        if (this._fromDate && day < this._fromDate) return false;
+        if (this._toDate && day > this._toDate) return false;
+        return true;
+      });
+      const totalCost = filtered.reduce((acc, s) => acc + Number(s.total_cost || 0), 0);
+      const totalKwh = filtered.reduce((acc, s) => acc + Number(s.kwh_added || 0), 0);
+      const vehOpts = ['<option value="all">All vehicles</option>']
+        .concat(
+          d.vehicles.map(
+            (v) => \`<option value="\${this._esc(v.id)}" \${this._sessionVehicleFilter === v.id ? 'selected' : ''}>\${this._esc(v.name)}</option>\`
+          )
+        )
+        .join('');
+
+      const rows = filtered.length
+        ? filtered
             .map(
               (s) => \`
               <tr>
@@ -1470,63 +1638,113 @@ class EVChargeTrackerPanel extends HTMLElement {
               </tr>\`
             )
             .join('')
-        : '<tr><td colspan="6" class="empty">No sessions recorded yet. Sessions start when a car enters its charging state.</td></tr>';
-      bodyHtml = \`<div class="card table-wrap"><table><thead><tr><th>Vehicle</th><th>Started</th><th>Location</th><th class="num">Energy</th><th class="num">Cost</th><th></th></tr></thead><tbody>\${rows}</tbody></table></div>\`;
+        : '<tr><td colspan="6" class="empty">No sessions match this date range yet.</td></tr>';
+
+      bodyHtml = \`
+        <div class="card" style="margin-bottom:14px">
+          <div class="toolbar">
+            <div class="toolbar-group">
+              <div class="tabs">
+                <button class="tab \${this._rangePreset === '7d' ? 'active' : ''}" data-preset="7d">7D</button>
+                <button class="tab \${this._rangePreset === '30d' ? 'active' : ''}" data-preset="30d">30D</button>
+                <button class="tab \${this._rangePreset === 'month' ? 'active' : ''}" data-preset="month">This Month</button>
+                <button class="tab \${this._rangePreset === 'all' ? 'active' : ''}" data-preset="all">All</button>
+              </div>
+              <input id="sessFrom" type="date" class="date-input" value="\${this._esc(this._fromDate)}" />
+              <span class="muted">to</span>
+              <input id="sessTo" type="date" class="date-input" value="\${this._esc(this._toDate)}" />
+            </div>
+            <div class="toolbar-group">
+              <select id="sessVehFilter" style="width:auto;min-width:150px">\${vehOpts}</select>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom:14px">
+          <div class="between" style="margin-bottom:12px">
+            <div>
+              <strong>\${this._chartMetric === 'cost' ? 'Daily charging cost' : 'Daily estimated energy'}</strong>
+              <span class="meta" style="margin-left:10px">\${filtered.length} sessions · \${totalKwh.toFixed(1)} kWh · \${this._fmtMoney(totalCost)}</span>
+            </div>
+            <div class="tabs">
+              <button class="tab \${this._chartMetric === 'cost' ? 'active' : ''}" data-metric="cost">Cost (\${this._esc(d.currency)})</button>
+              <button class="tab \${this._chartMetric === 'kwh' ? 'active' : ''}" data-metric="kwh">Energy (kWh)</button>
+            </div>
+          </div>
+          \${this._renderSessionsChart(filtered, d.currency)}
+        </div>
+
+        <div class="card table-wrap">
+          <table>
+            <thead><tr><th>Vehicle</th><th>Started</th><th>Location</th><th class="num">Energy</th><th class="num">Cost</th><th></th></tr></thead>
+            <tbody>\${rows}</tbody>
+          </table>
+        </div>
+      \`;
     }
 
-    // ---------------- VEHICLES ----------------
+    // ---------------- VEHICLES (Tidy 2-column grouped forms) ----------------
     else if (this._tab === 'vehicles') {
-      const addFormHtml = this._showAddVehicle
-        ? \`<div class="card" style="margin-bottom:16px">
-            <div class="between" style="margin-bottom:14px">
-              <strong>Add a new vehicle</strong>
-              <button class="secondary" id="cancelAddVeh">Cancel</button>
-            </div>
-            <div class="form-grid">
-              <div><label>Car name</label><input id="newVehName" type="text" placeholder="e.g. Polestar 4" /></div>
-              \${this._pickerSlot('newVehStatus', 'Charging status entity (trigger)', ['sensor', 'binary_sensor'], '')}
-              <div><label>Charging state word(s)</label><input id="newVehTrigger" type="text" value="charging" /><div class="hint">Matches state text only (ignores kW draw).</div></div>
-              \${this._pickerSlot('newVehSoc', 'Battery SoC entity (%)', ['sensor'], '')}
-              \${this._pickerSlot('newVehTracker', 'Location / device tracker', ['device_tracker', 'person'], '')}
-              <div><label>Battery capacity (kWh)</label><input id="newVehCap" type="number" step="0.5" min="10" value="75" /><div class="hint">Used with SoC % change to estimate kWh added.</div></div>
-              <div><label>Charging efficiency (%)</label><input id="newVehEff" type="number" step="1" min="65" max="100" value="90" /><div class="hint">Wall-to-battery energy retained (AC loss is ~10%). Set 100% for battery % only.</div></div>
-            </div>
-            <div style="margin-top:16px;display:flex;justify-content:flex-end">
-              <button class="primary" id="saveNewVeh">Create car &amp; entities</button>
-            </div>
-          </div>\`
-        : '';
+      const renderVehicleForm = (isNew, v = {}) => {
+        const prefix = isNew ? 'newVeh' : 'editVeh';
+        const triggers = isNew ? 'charging' : (v.charging_trigger_states || ['charging']).join(', ');
+        return \`<div class="card form-card">
+          <div class="between" style="margin-bottom:16px">
+            <strong style="font-size:15px">\${isNew ? 'Add a new vehicle' : 'Edit ' + this._esc(v.name)}</strong>
+            <button class="secondary" \${isNew ? 'id="cancelAddVeh"' : 'data-cancel-edit="1"'}>Cancel</button>
+          </div>
 
+          <div class="form-section">
+            <div class="section-title">Vehicle details</div>
+            <div class="form-grid-3">
+              <div class="field-wrap"><label>Car name</label><input id="\${prefix}Name" type="text" placeholder="e.g. Polestar 2" value="\${this._esc(v.name || '')}" /></div>
+              <div class="field-wrap"><label>Car style (for overview)</label>
+                <select id="\${prefix}Style">
+                  <option value="sedan" \${(v.body_style || 'sedan') === 'sedan' ? 'selected' : ''}>Sedan / Fastback</option>
+                  <option value="hatchback" \${v.body_style === 'hatchback' ? 'selected' : ''}>Hatchback</option>
+                  <option value="suv" \${v.body_style === 'suv' ? 'selected' : ''}>SUV / Crossover</option>
+                </select>
+              </div>
+              <div class="field-wrap"><label>Picture URL or /local path (optional)</label><input id="\${prefix}Img" type="text" placeholder="/local/polestar.jpg" value="\${this._esc(v.image_url || '')}" /><div class="hint">Leave blank to use HA entity picture or silhouette.</div></div>
+            </div>
+          </div>
+
+          <div class="form-section">
+            <div class="section-title">Home Assistant entities</div>
+            <div class="form-grid-2">
+              \${this._pickerSlot(prefix + 'Status', 'Charging status entity (trigger)', ['sensor', 'binary_sensor'], v.charging_state_entity || '', 'Starts tracking when state matches trigger word.')}
+              \${this._pickerSlot(prefix + 'Soc', 'Battery % entity (required for % & kWh)', ['sensor'], v.battery_soc_entity || '', 'Filtered to battery / % sensors.', 'battery')}
+              \${this._pickerSlot(prefix + 'Tracker', 'Location / device tracker', ['device_tracker', 'person'], v.device_tracker_entity || '', 'Used to check if parked at Home.')}
+              <div class="field-wrap"><label>Charging state word(s)</label><input id="\${prefix}Trigger" type="text" value="\${this._esc(triggers)}" /><div class="hint">Use "charging" for sensors or "on" for binary_sensor.</div></div>
+            </div>
+          </div>
+
+          <div class="form-section" style="border-bottom:0;padding-bottom:0">
+            <div class="section-title">Battery calculation</div>
+            <div class="form-grid-2">
+              <div class="field-wrap"><label>Battery capacity (kWh)</label><input id="\${prefix}Cap" type="number" step="0.5" min="10" value="\${v.battery_capacity_kwh ?? 75}" /><div class="hint">Usable pack size used to convert % gained to kWh.</div></div>
+              <div class="field-wrap"><label>Charging efficiency (%)</label><input id="\${prefix}Eff" type="number" step="1" min="65" max="100" value="\${v.charging_efficiency_pct ?? 90}" /><div class="hint">Wall-to-battery energy retained (AC loss is ~10%). Set 100 for raw battery %.</div></div>
+            </div>
+          </div>
+
+          <div style="margin-top:18px;display:flex;justify-content:flex-end">
+            <button class="primary" \${isNew ? 'id="saveNewVeh"' : \`data-save-veh="\${this._esc(v.id)}"\`}>\${isNew ? 'Create car & entities' : 'Save changes'}</button>
+          </div>
+        </div>\`;
+      };
+
+      const addFormHtml = this._showAddVehicle ? renderVehicleForm(true) : '';
       const cardsHtml = d.vehicles.length
         ? d.vehicles
             .map((v) => {
-              const isEdit = this._editingVehicleId === v.id;
-              if (isEdit) {
-                return \`<div class="card" style="margin-bottom:12px">
-                  <div class="between" style="margin-bottom:14px">
-                    <strong>Edit \${this._esc(v.name)}</strong>
-                    <button class="secondary" data-cancel-edit="1">Cancel</button>
-                  </div>
-                  <div class="form-grid">
-                    <div><label>Car name</label><input id="editVehName" type="text" value="\${this._esc(v.name)}" /></div>
-                    \${this._pickerSlot('editVehStatus', 'Charging status entity (trigger)', ['sensor', 'binary_sensor'], v.charging_state_entity)}
-                    <div><label>Charging state word(s)</label><input id="editVehTrigger" type="text" value="\${this._esc((v.charging_trigger_states || ['charging']).join(', '))}" /><div class="hint">Comma-separated, case-insensitive.</div></div>
-                    \${this._pickerSlot('editVehSoc', 'Battery SoC entity (%)', ['sensor'], v.battery_soc_entity)}
-                    \${this._pickerSlot('editVehTracker', 'Location / device tracker', ['device_tracker', 'person'], v.device_tracker_entity)}
-                    <div><label>Battery capacity (kWh)</label><input id="editVehCap" type="number" step="0.5" min="10" value="\${v.battery_capacity_kwh}" /></div>
-                    <div><label>Charging efficiency (%)</label><input id="editVehEff" type="number" step="1" min="65" max="100" value="\${v.charging_efficiency_pct}" /><div class="hint">Wall-to-battery energy retained. Set 100% for battery % only.</div></div>
-                  </div>
-                  <div style="margin-top:16px;display:flex;justify-content:flex-end;gap:8px">
-                    <button class="primary" data-save-veh="\${this._esc(v.id)}">Save changes</button>
-                  </div>
-                </div>\`;
-              }
+              if (this._editingVehicleId === v.id) return renderVehicleForm(false, v);
+              const socLabel = v.soc === null || v.soc === undefined ? 'Not set' : \`\${Math.round(v.soc)}%\`;
               return \`<div class="card" style="margin-bottom:12px">
                 <div class="between">
                   <div>
                     <strong>\${this._esc(v.name)}</strong>
                     <div class="meta">Status: <code>\${this._esc(v.charging_state_entity || 'not set')}</code> · Trigger: <code>\${this._esc((v.charging_trigger_states || ['charging']).join(', '))}</code></div>
-                    <div class="meta">Battery: <code>\${this._esc(v.battery_soc_entity || 'not set')}</code> (\${v.battery_capacity_kwh} kWh · \${v.charging_efficiency_pct}% eff) · Tracker: <code>\${this._esc(v.device_tracker_entity || 'not set')}</code></div>
+                    <div class="meta">Battery: <code>\${this._esc(v.battery_soc_entity || 'not set')}</code> (\${socLabel} · \${v.battery_capacity_kwh} kWh) · Tracker: <code>\${this._esc(v.device_tracker_entity || 'not set')}</code></div>
                   </div>
                   <div style="display:flex;gap:8px;align-items:center">
                     <button class="secondary" data-edit-veh="\${this._esc(v.id)}">Edit</button>
@@ -1540,7 +1758,7 @@ class EVChargeTrackerPanel extends HTMLElement {
               </div>\`;
             })
             .join('')
-        : \`<div class="card empty">No vehicles configured yet. Click "Add vehicle" to name your car and pick its Home Assistant entities.</div>\`;
+        : \`<div class="card empty">No vehicles configured yet. Click "Add vehicle" to name your car and pick its entities.</div>\`;
 
       bodyHtml = \`
         <div class="between" style="margin-bottom:14px">
@@ -1552,37 +1770,42 @@ class EVChargeTrackerPanel extends HTMLElement {
       \`;
     }
 
-    // ---------------- HOME ZONE ----------------
+    // ---------------- HOME ZONE (Tidy 2-column form) ----------------
     else if (this._tab === 'home') {
       const h = this._draftHome || d.home_zone;
-      bodyHtml = \`<div class="card">
-        <strong style="display:block;margin-bottom:14px">Home geofence settings</strong>
-        <div class="form-grid">
-          \${this._pickerSlot('homeZoneEntity', 'Home Assistant zone', ['zone'], h.zone_entity_id)}
-          <div><label>Display label</label><input id="homeLabel" type="text" value="\${this._esc(h.label)}" /></div>
-          <div><label>Detection mode</label>
-            <select id="homeMode">
-              <option value="hybrid" \${h.detection_mode === 'hybrid' ? 'selected' : ''}>Hybrid (zone name or radius)</option>
-              <option value="zone_name" \${h.detection_mode === 'zone_name' ? 'selected' : ''}>Zone name only</option>
-              <option value="radius" \${h.detection_mode === 'radius' ? 'selected' : ''}>GPS radius only</option>
-            </select>
-          </div>
-          <div><label>Radius (meters)</label><input id="homeRadius" type="number" min="25" max="2000" value="\${h.radius_meters}" /></div>
-          <div><label>Away charging rate (\${this._esc(d.currency)}/kWh)</label><input id="homeAwayRate" type="number" step="0.005" min="0" value="\${h.away_price_per_kwh}" /></div>
-          <div style="display:flex;align-items:flex-end;padding-bottom:8px">
-            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin:0">
-              <input id="homeTrackAway" type="checkbox" style="width:auto" \${h.track_away_sessions ? 'checked' : ''} />
-              <span>Track away / public sessions</span>
-            </label>
+      bodyHtml = \`<div class="card form-card">
+        <strong style="display:block;font-size:15px;margin-bottom:16px">Home geofence settings</strong>
+        <div class="form-section">
+          <div class="form-grid-2">
+            \${this._pickerSlot('homeZoneEntity', 'Home Assistant zone', ['zone'], h.zone_entity_id, 'Uses this zone’s latitude and longitude.')}
+            <div class="field-wrap"><label>Display label</label><input id="homeLabel" type="text" value="\${this._esc(h.label)}" /></div>
+            <div class="field-wrap"><label>Detection mode</label>
+              <select id="homeMode">
+                <option value="hybrid" \${h.detection_mode === 'hybrid' ? 'selected' : ''}>Hybrid (zone name or radius)</option>
+                <option value="zone_name" \${h.detection_mode === 'zone_name' ? 'selected' : ''}>Zone name only</option>
+                <option value="radius" \${h.detection_mode === 'radius' ? 'selected' : ''}>GPS radius only</option>
+              </select>
+            </div>
+            <div class="field-wrap"><label>Geofence radius (meters)</label><input id="homeRadius" type="number" min="25" max="2000" value="\${h.radius_meters}" /></div>
           </div>
         </div>
-        <div style="margin-top:16px;display:flex;justify-content:flex-end">
+        <div class="form-section" style="border-bottom:0;padding-bottom:0">
+          <div class="section-title">Away / public charging</div>
+          <div class="form-grid-2" style="align-items:center">
+            <label class="checkbox-row">
+              <input id="homeTrackAway" type="checkbox" style="width:auto" \${h.track_away_sessions ? 'checked' : ''} />
+              <span>Track charging sessions outside Home</span>
+            </label>
+            <div class="field-wrap"><label>Away charging rate (\${this._esc(d.currency)}/kWh)</label><input id="homeAwayRate" type="number" step="0.005" min="0" value="\${h.away_price_per_kwh}" /></div>
+          </div>
+        </div>
+        <div style="margin-top:18px;display:flex;justify-content:flex-end">
           <button id="saveHomeBtn" class="primary">Save home settings</button>
         </div>
       </div>\`;
     }
 
-    // ---------------- TARIFFS (SIMPLE, CUSTOM LABELS, NO FIXED TIER) ----------------
+    // ---------------- TARIFFS ----------------
     else if (this._tab === 'tariffs') {
       const t = this._draftTariffs || d.tariffs;
       const currencyOpts = CURRENCIES.map(
@@ -1616,21 +1839,21 @@ class EVChargeTrackerPanel extends HTMLElement {
 
       bodyHtml = \`
         <div class="card" style="margin-bottom:14px">
-          <div class="form-grid">
-            <div><label>Pricing mode</label>
+          <div class="form-grid-3">
+            <div class="field-wrap"><label>Pricing mode</label>
               <select id="tariffMode">
                 <option value="schedule" \${t.mode === 'schedule' ? 'selected' : ''}>Time-of-day schedule</option>
                 <option value="sensor" \${t.mode === 'sensor' ? 'selected' : ''}>Dynamic HA price sensor</option>
               </select>
             </div>
-            <div><label>Currency</label><select id="tariffCurrency">\${currencyOpts}</select></div>
-            <div><label>Fallback rate (\${this._esc(t.currency_symbol)}/kWh)</label><input id="tariffFallback" type="number" step="0.005" min="0" value="\${t.fallback_price_per_kwh}" /></div>
-            \${
-              t.mode === 'sensor'
-                ? this._pickerSlot('tariffSensor', 'Dynamic price sensor entity', ['sensor'], t.dynamic_price_entity || '')
-                : ''
-            }
+            <div class="field-wrap"><label>Currency</label><select id="tariffCurrency">\${currencyOpts}</select></div>
+            <div class="field-wrap"><label>Fallback rate (\${this._esc(t.currency_symbol)}/kWh)</label><input id="tariffFallback" type="number" step="0.005" min="0" value="\${t.fallback_price_per_kwh}" /></div>
           </div>
+          \${
+            t.mode === 'sensor'
+              ? \`<div style="margin-top:14px;max-width:460px">\${this._pickerSlot('tariffSensor', 'Dynamic price sensor entity', ['sensor'], t.dynamic_price_entity || '')}</div>\`
+              : ''
+          }
         </div>
 
         <div class="card table-wrap">
@@ -1644,7 +1867,7 @@ class EVChargeTrackerPanel extends HTMLElement {
           <table>
             <thead>
               <tr>
-                <th>Label (custom name)</th>
+                <th>Label</th>
                 <th>Days</th>
                 <th>Start</th>
                 <th>End</th>
@@ -1661,21 +1884,39 @@ class EVChargeTrackerPanel extends HTMLElement {
     this.shadowRoot.innerHTML = \`
       <style>
         :host { display: block; min-height: 100vh; background: var(--primary-background-color, #f4f6f8); color: var(--primary-text-color, #0f172a); font-family: var(--paper-font-body1_-_font-family, sans-serif); padding: 24px; box-sizing: border-box; }
+        .container { max-width: 1140px; margin: 0 auto; }
         .header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 20px; }
         h1 { margin: 0; font-size: 22px; font-weight: 600; }
-        .tabs { display: flex; flex-wrap: wrap; gap: 4px; background: var(--secondary-background-color, rgba(148,163,184,0.16)); padding: 4px; border-radius: 8px; }
-        .tab { border: 0; background: transparent; color: var(--secondary-text-color, #475569); padding: 7px 14px; border-radius: 6px; font-size: 13px; font-weight: 500; cursor: pointer; }
+        .tabs { display: inline-flex; flex-wrap: wrap; gap: 4px; background: var(--secondary-background-color, rgba(148,163,184,0.16)); padding: 4px; border-radius: 8px; }
+        .tab { border: 0; background: transparent; color: var(--secondary-text-color, #475569); padding: 7px 13px; border-radius: 6px; font-size: 13px; font-weight: 500; cursor: pointer; white-space: nowrap; }
         .tab.active { background: var(--card-background-color, #fff); color: var(--primary-text-color, #0f172a); }
         .notice { margin-bottom: 14px; padding: 10px 14px; border-radius: 8px; background: rgba(2,132,199,0.12); color: var(--primary-text-color, #0f172a); font-size: 13px; }
-        .kpi-grid, .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; margin-bottom: 16px; }
-        .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; }
+        .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; margin-bottom: 16px; }
+        .car-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
         .card { background: var(--card-background-color, #fff); border: 1px solid var(--divider-color, #e2e8f0); border-radius: 10px; padding: 18px; }
+        .form-card { margin-bottom: 16px; }
+        .form-section { padding: 14px 0; border-bottom: 1px solid var(--divider-color, #e2e8f0); }
+        .section-title { font-size: 12px; font-weight: 600; color: var(--secondary-text-color, #64748b); margin-bottom: 12px; }
+        .form-grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; align-items: start; }
+        .form-grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px; align-items: start; }
+        .field-wrap { min-width: 0; }
+        .car-card { padding: 0; overflow: hidden; }
+        .car-media { height: 150px; background: var(--secondary-background-color, #eef1f5); display: flex; align-items: center; justify-content: center; overflow: hidden; }
+        .car-photo { width: 100%; height: 100%; object-fit: cover; }
+        .car-svg { width: 82%; max-width: 240px; height: auto; color: var(--primary-text-color, #334155); }
+        .car-body { padding: 16px; }
+        .car-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--divider-color, #e2e8f0); font-size: 13px; }
+        .car-stats .label { display: block; font-size: 11px; margin-bottom: 2px; }
         .label { font-size: 12px; color: var(--secondary-text-color, #64748b); }
         .value { font-size: 24px; font-weight: 600; margin-top: 6px; font-variant-numeric: tabular-nums; }
         .unit { font-size: 13px; font-weight: 400; margin-left: 4px; color: var(--secondary-text-color, #64748b); }
         .meta { font-size: 12px; color: var(--secondary-text-color, #64748b); margin-top: 4px; }
-        .entity { font-family: monospace; font-size: 11px; color: var(--secondary-text-color, #64748b); margin-top: 8px; }
+        .entity { font-family: monospace; font-size: 11px; color: var(--secondary-text-color, #64748b); margin-top: 6px; }
         .between { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; }
+        .toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; }
+        .toolbar-group { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+        .date-input { width: auto; font-family: monospace; font-size: 12px; padding: 7px 9px; }
+        .chart-svg { width: 100%; height: auto; display: block; }
         .green { color: #16a34a; font-weight: 600; font-size: 12px; }
         .muted { color: var(--secondary-text-color, #64748b); font-size: 12px; }
         .table-wrap { overflow-x: auto; padding: 0; }
@@ -1683,29 +1924,33 @@ class EVChargeTrackerPanel extends HTMLElement {
         th, td { text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--divider-color, #e2e8f0); vertical-align: middle; }
         th { font-size: 11px; color: var(--secondary-text-color, #64748b); font-weight: 600; white-space: nowrap; }
         .num { text-align: right; font-variant-numeric: tabular-nums; font-family: monospace; }
-        .empty { text-align: center; padding: 32px; color: var(--secondary-text-color, #64748b); }
+        .empty { text-align: center; padding: 28px; color: var(--secondary-text-color, #64748b); font-size: 13px; }
         label { display: block; font-size: 12px; color: var(--secondary-text-color, #64748b); margin-bottom: 6px; }
-        input, select { width: 100%; box-sizing: border-box; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--divider-color, #cbd5e1); background: var(--primary-background-color, #fff); color: inherit; font-size: 13px; }
-        .cell-input { padding: 6px 8px; font-size: 12px; min-width: 90px; }
+        .checkbox-row { display: flex; align-items: center; gap: 8px; margin: 18px 0 0; cursor: pointer; font-size: 13px; color: inherit; }
+        input, select { width: 100%; box-sizing: border-box; height: 40px; padding: 0 10px; border-radius: 6px; border: 1px solid var(--divider-color, #cbd5e1); background: var(--primary-background-color, #fff); color: inherit; font-size: 13px; }
+        .cell-input { height: 34px; padding: 0 8px; font-size: 12px; min-width: 90px; }
         .num-input { text-align: right; width: 96px; }
         .mono { font-family: monospace; }
-        .hint { font-size: 11px; color: var(--secondary-text-color, #64748b); margin-top: 4px; line-height: 1.35; }
+        .hint { font-size: 11px; color: var(--secondary-text-color, #64748b); margin-top: 5px; line-height: 1.35; }
         .wrap-flag { font-size: 10px; font-family: monospace; color: var(--primary-color, #0284c7); white-space: nowrap; }
         .picker-slot { min-width: 0; }
-        button.primary { background: #0f172a; color: #ffffff; border: 0; padding: 8px 14px; border-radius: 6px; font-size: 13px; font-weight: 500; cursor: pointer; white-space: nowrap; }
+        button.primary { background: #0f172a; color: #ffffff; border: 0; padding: 9px 16px; border-radius: 6px; font-size: 13px; font-weight: 500; cursor: pointer; white-space: nowrap; }
         @media (prefers-color-scheme: dark) {
           button.primary { background: #38bdf8; color: #0f172a; }
         }
         button.secondary { background: transparent; color: inherit; border: 1px solid var(--divider-color, #cbd5e1); padding: 7px 12px; border-radius: 6px; font-size: 13px; cursor: pointer; white-space: nowrap; }
         button.danger { background: #dc2626; color: #fff; border: 0; padding: 7px 12px; border-radius: 6px; font-size: 12px; cursor: pointer; white-space: nowrap; }
         button.link-del { background: transparent; border: 0; color: #dc2626; cursor: pointer; font-size: 12px; white-space: nowrap; }
+        button.text-link { margin-top: 10px; background: transparent; border: 0; padding: 0; color: #0284c7; font-size: 12px; font-weight: 500; cursor: pointer; }
       </style>
-      <div class="header">
-        <h1>${panelTitle}</h1>
-        <div class="tabs">\${navHtml}</div>
+      <div class="container">
+        <div class="header">
+          <h1>${panelTitle}</h1>
+          <div class="tabs">\${navHtml}</div>
+        </div>
+        \${this._notice ? \`<div class="notice">\${this._esc(this._notice)}</div>\` : ''}
+        \${bodyHtml}
       </div>
-      \${this._notice ? \`<div class="notice">\${this._esc(this._notice)}</div>\` : ''}
-      \${bodyHtml}
     \`;
 
     this._mountPickers();
@@ -1732,13 +1977,61 @@ class EVChargeTrackerPanel extends HTMLElement {
       });
     }
 
+    sr.querySelectorAll('[data-fix-veh]').forEach((el) => {
+      el.addEventListener('click', () => {
+        this._tab = 'vehicles';
+        this._editingVehicleId = el.getAttribute('data-fix-veh');
+        this._render();
+      });
+    });
+
+    // Sessions date presets & metric toggle
+    sr.querySelectorAll('[data-preset]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const preset = el.getAttribute('data-preset');
+        this._rangePreset = preset;
+        const end = new Date();
+        if (preset === '7d') {
+          const st = new Date(end);
+          st.setDate(st.getDate() - 6);
+          this._fromDate = toIsoDate(st);
+          this._toDate = toIsoDate(end);
+        } else if (preset === '30d') {
+          const st = new Date(end);
+          st.setDate(st.getDate() - 29);
+          this._fromDate = toIsoDate(st);
+          this._toDate = toIsoDate(end);
+        } else if (preset === 'month') {
+          this._fromDate = toIsoDate(new Date(end.getFullYear(), end.getMonth(), 1));
+          this._toDate = toIsoDate(end);
+        } else if (preset === 'all') {
+          this._fromDate = '';
+          this._toDate = '';
+        }
+        this._render();
+      });
+    });
+    const sessFrom = sr.getElementById('sessFrom');
+    if (sessFrom) sessFrom.addEventListener('change', (e) => { this._rangePreset = 'custom'; this._fromDate = e.target.value; this._render(); });
+    const sessTo = sr.getElementById('sessTo');
+    if (sessTo) sessTo.addEventListener('change', (e) => { this._rangePreset = 'custom'; this._toDate = e.target.value; this._render(); });
+    const sessVeh = sr.getElementById('sessVehFilter');
+    if (sessVeh) sessVeh.addEventListener('change', (e) => { this._sessionVehicleFilter = e.target.value; this._render(); });
+
+    sr.querySelectorAll('[data-metric]').forEach((el) => {
+      el.addEventListener('click', () => {
+        this._chartMetric = el.getAttribute('data-metric');
+        this._render();
+      });
+    });
+
     sr.querySelectorAll('[data-del-session]').forEach((el) => {
       el.addEventListener('click', () =>
         this._callWs('ev_charge_tracker/delete_session', { session_id: el.getAttribute('data-del-session') }, 'Session deleted')
       );
     });
 
-    // Vehicles actions
+    // Vehicles CRUD
     const openAdd = sr.getElementById('openAddVeh');
     if (openAdd) openAdd.addEventListener('click', () => { this._showAddVehicle = true; this._render(); });
     const cancelAdd = sr.getElementById('cancelAddVeh');
@@ -1754,6 +2047,8 @@ class EVChargeTrackerPanel extends HTMLElement {
         }
         const vehicle = {
           name,
+          body_style: sr.getElementById('newVehStyle').value,
+          image_url: sr.getElementById('newVehImg').value.trim(),
           charging_state_entity: this._pickerValues['newVehStatus'] || '',
           charging_trigger_states: sr.getElementById('newVehTrigger').value,
           battery_soc_entity: this._pickerValues['newVehSoc'] || '',
@@ -1783,6 +2078,8 @@ class EVChargeTrackerPanel extends HTMLElement {
         const vehicle = {
           id,
           name: sr.getElementById('editVehName').value.trim() || 'My EV',
+          body_style: sr.getElementById('editVehStyle').value,
+          image_url: sr.getElementById('editVehImg').value.trim(),
           charging_state_entity: this._pickerValues['editVehStatus'] || '',
           charging_trigger_states: sr.getElementById('editVehTrigger').value,
           battery_soc_entity: this._pickerValues['editVehSoc'] || '',
@@ -1802,10 +2099,8 @@ class EVChargeTrackerPanel extends HTMLElement {
         this._render();
       });
     });
-
     const cancelRem = sr.querySelector('[data-cancel-remove]');
     if (cancelRem) cancelRem.addEventListener('click', () => { this._confirmRemoveId = null; this._render(); });
-
     sr.querySelectorAll('[data-confirm-remove]').forEach((el) => {
       el.addEventListener('click', () => {
         const id = el.getAttribute('data-confirm-remove');
@@ -1814,7 +2109,7 @@ class EVChargeTrackerPanel extends HTMLElement {
       });
     });
 
-    // Home Zone actions
+    // Home Zone
     const saveHome = sr.getElementById('saveHomeBtn');
     if (saveHome) {
       saveHome.addEventListener('click', () => {
@@ -1831,7 +2126,7 @@ class EVChargeTrackerPanel extends HTMLElement {
       });
     }
 
-    // Tariffs actions
+    // Tariffs
     const tariffMode = sr.getElementById('tariffMode');
     if (tariffMode) {
       tariffMode.addEventListener('change', (e) => {
@@ -1881,7 +2176,6 @@ class EVChargeTrackerPanel extends HTMLElement {
         this._draftTariffs.windows.push({
           id: 'win_' + Date.now().toString(36),
           name: 'New Tariff',
-          tier: 'off_peak',
           day_pattern: 'all',
           start_time: '00:00',
           end_time: '04:00',
@@ -1910,14 +2204,10 @@ customElements.define('ev-charge-tracker-panel', EVChargeTrackerPanel);
   const readmeMd = `# EV Charge Tracker v${version} — Custom Component
 
 ## What changed in v${version}
-- **No assumed car models**: starts blank and prompts for your own car name during setup or inside the **Vehicles** tab.
-- **Dynamic Add / Remove Cars**: adding a car creates its Home Assistant \`binary_sensor\` entities immediately (no restart); removing a car cleans them out of the Entity Registry.
-- **Fully editable Tariffs & Home Zone**: add, edit, reorder, and delete time-of-day windows, switch currencies, choose dynamic HA price sensors, and save straight from the sidebar panel.
-
-## Updating an existing install
-1. Replace \`/config/custom_components/ev_charge_tracker/\` with the updated folder.
-2. Restart Home Assistant and hard-refresh your browser (\`Ctrl+Shift+R\` / \`Cmd+Shift+R\`).
-3. If you still see old sample cars from v1.0.0, open the **Vehicles** tab in the sidebar panel and click **Remove** on them — their entities will be deleted from Home Assistant immediately.
+- **Tidy grouped forms**: Vehicle & Home settings now sit in clean 2/3-column layouts with aligned inputs inside a centered container.
+- **Smart Battery % & Binary Sensor hints**: Battery % picker filters to battery/% entities, shows \`—\` instead of \`0%\` when unset, and automatically switches trigger word to \`"on"\` if you pick a \`binary_sensor.*\`.
+- **Car pictures on Overview**: Uses custom image URLs / \`/local/\` photos, automatic Home Assistant \`entity_picture\` attributes, or built-in sedan/hatchback/SUV silhouettes.
+- **Sessions date selector & graph**: Filter sessions by preset (\`7D\`, \`30D\`, \`This Month\`, \`All\`), custom date range, and vehicle with an interactive daily **Cost / Energy (kWh)** bar chart.
 `;
 
   return [
@@ -1930,13 +2220,13 @@ customElements.define('ev-charge-tracker-panel', EVChargeTrackerPanel);
     {
       path: 'custom_components/ev_charge_tracker/coordinator.py',
       language: 'python',
-      description: 'Dynamic vehicle add/remove, state-only sessions & TOU splitter.',
+      description: 'Dynamic vehicle add/remove, state-only sessions, car pictures & TOU splitter.',
       content: coordinatorPy,
     },
     {
       path: 'custom_components/ev_charge_tracker/www/ev-charge-panel.js',
       language: 'javascript',
-      description: 'Full editable sidebar panel (Vehicles, Home & Tariffs).',
+      description: 'Tidy sidebar panel with car photos, battery % filter & sessions graph.',
       content: panelJs,
     },
     {
@@ -1960,13 +2250,13 @@ customElements.define('ev-charge-tracker-panel', EVChargeTrackerPanel);
     {
       path: 'custom_components/ev_charge_tracker/const.py',
       language: 'python',
-      description: 'Defaults with empty vehicle list (no assumed models).',
+      description: 'Defaults with empty vehicle list & 2 clean tariff windows.',
       content: constPy,
     },
     {
       path: 'custom_components/ev_charge_tracker/manifest.json',
       language: 'json',
-      description: 'Home Assistant integration manifest (v1.1.0).',
+      description: 'Home Assistant integration manifest (v1.3.0).',
       content: manifestJson,
     },
     {
@@ -1991,7 +2281,7 @@ export async function downloadIntegrationZip(
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = 'ev_charge_tracker_v1.2.0.zip';
+  a.download = 'ev_charge_tracker_v1.3.0.zip';
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
