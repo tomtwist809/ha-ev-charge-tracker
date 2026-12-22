@@ -4,7 +4,6 @@ import {
   DayPattern,
   HAEntityState,
   TariffConfig,
-  TariffTier,
   TariffWindow,
 } from '../types/ha';
 import {
@@ -274,7 +273,6 @@ export const TariffsView: React.FC<TariffsViewProps> = ({
             <thead>
               <tr className="border-b border-slate-100 dark:border-[#243041] text-[11px] font-medium text-slate-500 dark:text-slate-400">
                 <th className="py-3 px-6">Label</th>
-                <th className="py-3 px-3">Tier</th>
                 <th className="py-3 px-3">Days</th>
                 <th className="py-3 px-3">Start</th>
                 <th className="py-3 px-3">End</th>
@@ -287,27 +285,14 @@ export const TariffsView: React.FC<TariffsViewProps> = ({
                 const wrapsMidnight = win.endTime < win.startTime;
                 return (
                   <tr key={win.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                    <td className="py-3 px-6 min-w-[160px]">
+                    <td className="py-3 px-6 min-w-[180px]">
                       <input
                         type="text"
                         value={win.name}
                         onChange={(e) => onUpdateWindow(win.id, { name: e.target.value })}
+                        placeholder="e.g. Off-Peak, Day"
                         className="w-full px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 text-xs font-medium focus:outline-none focus:ring-2 focus:ring-sky-500"
                       />
-                    </td>
-                    <td className="py-3 px-3 min-w-[140px]">
-                      <select
-                        value={win.tier}
-                        onChange={(e) =>
-                          onUpdateWindow(win.id, { tier: e.target.value as TariffTier })
-                        }
-                        className="w-full px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 text-xs"
-                      >
-                        <option value="super_off_peak">Super Off-Peak</option>
-                        <option value="off_peak">Off-Peak</option>
-                        <option value="mid_peak">Mid-Peak</option>
-                        <option value="peak">Peak</option>
-                      </select>
                     </td>
                     <td className="py-3 px-3 min-w-[120px]">
                       <select

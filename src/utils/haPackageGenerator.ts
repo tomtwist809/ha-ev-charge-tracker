@@ -125,7 +125,7 @@ export function generateIntegrationFiles(
   const panelPath = 'ev-charge-tracker';
   const panelTitle = config.panelTitle || 'EV Charging';
   const panelIcon = config.panelIcon || 'mdi:car-electric';
-  const version = '1.1.0';
+  const version = '1.2.0';
 
   const pyBool = (b: boolean) => (b ? 'True' : 'False');
   const vehiclesSource = includePreviewVehicles ? config.vehicles : [];
@@ -1242,14 +1242,39 @@ class EVChargeTrackerPanel extends HTMLElement {
     this._showAddVehicle = false;
     this._notice = '';
     this._confirmRemoveId = null;
+    this._pickerReady = false;
+    this._pickerValues = {};
   }
 
   set hass(hass) {
     const first = !this._hass;
     this._hass = hass;
+    // Keep any mounted native <ha-entity-picker> elements in sync.
+    if (this.shadowRoot) {
+      this.shadowRoot.querySelectorAll('ha-entity-picker').forEach((el) => {
+        el.hass = hass;
+      });
+    }
     if (first) {
+      this._ensurePickerLoaded();
       this._refresh();
     }
+  }
+
+  async _ensurePickerLoaded() {
+    if (customElements.get('ha-entity-picker')) {
+      this._pickerReady = true;
+      return;
+    }
+    try {
+      if (typeof window.loadCardHelpers === 'function') {
+        await window.loadCardHelpers();
+      }
+    } catch {
+      // Ignore loader failure and use built-in searchable fallback
+    }
+    this._pickerReady = Boolean(customElements.get('ha-entity-picker'));
+    if (this._payload) this._mountPickers();
   }
 
   async _refresh() {
@@ -1280,7 +1305,7 @@ class EVChargeTrackerPanel extends HTMLElement {
         this._notice = '';
         this._render();
       }
-    }, 2400);
+    }, 2600);
   }
 
   _esc(val) {
@@ -1291,19 +1316,71 @@ class EVChargeTrackerPanel extends HTMLElement {
       .replace(/"/g, '&quot;');
   }
 
-  _entityOptions(domains, selected) {
-    const ids = Object.keys(this._hass?.states || {})
-      .filter((id) => domains.some((d) => id.startsWith(d + '.')))
-      .sort();
-    const blank = \`<option value="">-- Select entity --</option>\`;
-    const opts = ids.map(
-      (id) =>
-        \`<option value="\${this._esc(id)}" \${id === selected ? 'selected' : ''}>\${this._esc(id)}</option>\`
-    );
-    if (selected && !ids.includes(selected)) {
-      opts.unshift(\`<option value="\${this._esc(selected)}" selected>\${this._esc(selected)}</option>\`);
-    }
-    return blank + opts.join('');
+  _pickerSlot(key, label, domains, value) {
+    this._pickerValues[key] = value || '';
+    return \`<div class="picker-slot" data-picker-key="\${this._esc(key)}" data-picker-label="\${this._esc(label)}" data-picker-domains="\${this._esc(domains.join(','))}" data-picker-value="\${this._esc(value || '')}"></div>\`;
+  }
+
+  _mountPickers() {
+    const sr = this.shadowRoot;
+    if (!sr || !this._hass) return;
+
+    sr.querySelectorAll('.picker-slot').forEach((slot) => {
+      if (slot.childNodes.length > 0) return;
+      const key = slot.getAttribute('data-picker-key');
+      const label = slot.getAttribute('data-picker-label');
+      const domains = (slot.getAttribute('data-picker-domains') || '')
+        .split(',')
+        .map((d) => d.trim())
+        .filter(Boolean);
+      const initial = slot.getAttribute('data-picker-value') || '';
+
+      // 1) Prefer Home Assistant's native <ha-entity-picker>
+      if (customElements.get('ha-entity-picker')) {
+        const picker = document.createElement('ha-entity-picker');
+        picker.hass = this._hass;
+        picker.label = label;
+        picker.value = initial;
+        picker.includeDomains = domains;
+        picker.allowCustomEntity = true;
+        picker.style.display = 'block';
+        picker.style.width = '100%';
+        picker.addEventListener('value-changed', (ev) => {
+          ev.stopPropagation();
+          this._pickerValues[key] = ev.detail?.value || '';
+        });
+        slot.appendChild(picker);
+        return;
+      }
+
+      // 2) Graceful searchable combobox fallback using datalist (never a giant unsearchable select)
+      const listId = 'dl_' + key;
+      const entities = Object.values(this._hass.states || {})
+        .filter((st) => domains.some((d) => st.entity_id.startsWith(d + '.')))
+        .sort((a, b) => a.entity_id.localeCompare(b.entity_id));
+
+      const lbl = document.createElement('label');
+      lbl.textContent = label;
+      const input = document.createElement('input');
+      input.type = 'search';
+      input.setAttribute('list', listId);
+      input.placeholder = 'Search by name or entity ID...';
+      input.value = initial;
+      input.addEventListener('input', (e) => {
+        this._pickerValues[key] = e.target.value.trim();
+      });
+      const dl = document.createElement('datalist');
+      dl.id = listId;
+      for (const ent of entities) {
+        const opt = document.createElement('option');
+        opt.value = ent.entity_id;
+        opt.label = ent.attributes?.friendly_name || ent.entity_id;
+        dl.appendChild(opt);
+      }
+      slot.appendChild(lbl);
+      slot.appendChild(input);
+      slot.appendChild(dl);
+    });
   }
 
   _fmtMoney(val) {
@@ -1401,20 +1478,20 @@ class EVChargeTrackerPanel extends HTMLElement {
     else if (this._tab === 'vehicles') {
       const addFormHtml = this._showAddVehicle
         ? \`<div class="card" style="margin-bottom:16px">
-            <div class="between" style="margin-bottom:12px">
+            <div class="between" style="margin-bottom:14px">
               <strong>Add a new vehicle</strong>
               <button class="secondary" id="cancelAddVeh">Cancel</button>
             </div>
             <div class="form-grid">
-              <div><label>Car name</label><input id="newVehName" type="text" placeholder="e.g. Family EV" /></div>
-              <div><label>Charging status entity (trigger)</label><select id="newVehStatus">\${this._entityOptions(['sensor', 'binary_sensor'], '')}</select></div>
-              <div><label>Trigger state(s)</label><input id="newVehTrigger" type="text" value="charging" /></div>
-              <div><label>Battery SoC entity (%)</label><select id="newVehSoc">\${this._entityOptions(['sensor'], '')}</select></div>
-              <div><label>Device tracker / location entity</label><select id="newVehTracker">\${this._entityOptions(['device_tracker', 'person'], '')}</select></div>
-              <div><label>Battery capacity (kWh)</label><input id="newVehCap" type="number" step="0.5" min="10" value="75" /></div>
-              <div><label>Charging efficiency (%)</label><input id="newVehEff" type="number" step="1" min="65" max="100" value="90" /></div>
+              <div><label>Car name</label><input id="newVehName" type="text" placeholder="e.g. Polestar 4" /></div>
+              \${this._pickerSlot('newVehStatus', 'Charging status entity (trigger)', ['sensor', 'binary_sensor'], '')}
+              <div><label>Charging state word(s)</label><input id="newVehTrigger" type="text" value="charging" /><div class="hint">Matches state text only (ignores kW draw).</div></div>
+              \${this._pickerSlot('newVehSoc', 'Battery SoC entity (%)', ['sensor'], '')}
+              \${this._pickerSlot('newVehTracker', 'Location / device tracker', ['device_tracker', 'person'], '')}
+              <div><label>Battery capacity (kWh)</label><input id="newVehCap" type="number" step="0.5" min="10" value="75" /><div class="hint">Used with SoC % change to estimate kWh added.</div></div>
+              <div><label>Charging efficiency (%)</label><input id="newVehEff" type="number" step="1" min="65" max="100" value="90" /><div class="hint">Wall-to-battery energy retained (AC loss is ~10%). Set 100% for battery % only.</div></div>
             </div>
-            <div style="margin-top:14px;display:flex;justify-content:flex-end">
+            <div style="margin-top:16px;display:flex;justify-content:flex-end">
               <button class="primary" id="saveNewVeh">Create car &amp; entities</button>
             </div>
           </div>\`
@@ -1426,20 +1503,20 @@ class EVChargeTrackerPanel extends HTMLElement {
               const isEdit = this._editingVehicleId === v.id;
               if (isEdit) {
                 return \`<div class="card" style="margin-bottom:12px">
-                  <div class="between" style="margin-bottom:12px">
+                  <div class="between" style="margin-bottom:14px">
                     <strong>Edit \${this._esc(v.name)}</strong>
                     <button class="secondary" data-cancel-edit="1">Cancel</button>
                   </div>
                   <div class="form-grid">
                     <div><label>Car name</label><input id="editVehName" type="text" value="\${this._esc(v.name)}" /></div>
-                    <div><label>Charging status entity</label><select id="editVehStatus">\${this._entityOptions(['sensor', 'binary_sensor'], v.charging_state_entity)}</select></div>
-                    <div><label>Trigger state(s)</label><input id="editVehTrigger" type="text" value="\${this._esc((v.charging_trigger_states || ['charging']).join(', '))}" /></div>
-                    <div><label>Battery SoC entity (%)</label><select id="editVehSoc">\${this._entityOptions(['sensor'], v.battery_soc_entity)}</select></div>
-                    <div><label>Device tracker entity</label><select id="editVehTracker">\${this._entityOptions(['device_tracker', 'person'], v.device_tracker_entity)}</select></div>
+                    \${this._pickerSlot('editVehStatus', 'Charging status entity (trigger)', ['sensor', 'binary_sensor'], v.charging_state_entity)}
+                    <div><label>Charging state word(s)</label><input id="editVehTrigger" type="text" value="\${this._esc((v.charging_trigger_states || ['charging']).join(', '))}" /><div class="hint">Comma-separated, case-insensitive.</div></div>
+                    \${this._pickerSlot('editVehSoc', 'Battery SoC entity (%)', ['sensor'], v.battery_soc_entity)}
+                    \${this._pickerSlot('editVehTracker', 'Location / device tracker', ['device_tracker', 'person'], v.device_tracker_entity)}
                     <div><label>Battery capacity (kWh)</label><input id="editVehCap" type="number" step="0.5" min="10" value="\${v.battery_capacity_kwh}" /></div>
-                    <div><label>Charging efficiency (%)</label><input id="editVehEff" type="number" step="1" min="65" max="100" value="\${v.charging_efficiency_pct}" /></div>
+                    <div><label>Charging efficiency (%)</label><input id="editVehEff" type="number" step="1" min="65" max="100" value="\${v.charging_efficiency_pct}" /><div class="hint">Wall-to-battery energy retained. Set 100% for battery % only.</div></div>
                   </div>
-                  <div style="margin-top:14px;display:flex;justify-content:flex-end;gap:8px">
+                  <div style="margin-top:16px;display:flex;justify-content:flex-end;gap:8px">
                     <button class="primary" data-save-veh="\${this._esc(v.id)}">Save changes</button>
                   </div>
                 </div>\`;
@@ -1449,7 +1526,7 @@ class EVChargeTrackerPanel extends HTMLElement {
                   <div>
                     <strong>\${this._esc(v.name)}</strong>
                     <div class="meta">Status: <code>\${this._esc(v.charging_state_entity || 'not set')}</code> · Trigger: <code>\${this._esc((v.charging_trigger_states || ['charging']).join(', '))}</code></div>
-                    <div class="meta">Battery: <code>\${this._esc(v.battery_soc_entity || 'not set')}</code> (\${v.battery_capacity_kwh} kWh) · Tracker: <code>\${this._esc(v.device_tracker_entity || 'not set')}</code></div>
+                    <div class="meta">Battery: <code>\${this._esc(v.battery_soc_entity || 'not set')}</code> (\${v.battery_capacity_kwh} kWh · \${v.charging_efficiency_pct}% eff) · Tracker: <code>\${this._esc(v.device_tracker_entity || 'not set')}</code></div>
                   </div>
                   <div style="display:flex;gap:8px;align-items:center">
                     <button class="secondary" data-edit-veh="\${this._esc(v.id)}">Edit</button>
@@ -1463,11 +1540,11 @@ class EVChargeTrackerPanel extends HTMLElement {
               </div>\`;
             })
             .join('')
-        : \`<div class="card empty">No vehicles configured yet. Click "Add vehicle" to name your car and create its Home Assistant entities.</div>\`;
+        : \`<div class="card empty">No vehicles configured yet. Click "Add vehicle" to name your car and pick its Home Assistant entities.</div>\`;
 
       bodyHtml = \`
         <div class="between" style="margin-bottom:14px">
-          <div class="meta" style="margin:0">Adding or removing a car immediately creates or removes its Home Assistant entities.</div>
+          <div class="meta" style="margin:0">Uses Home Assistant&apos;s searchable entity picker. Adding or removing a car updates its entities immediately.</div>
           \${this._showAddVehicle ? '' : '<button class="primary" id="openAddVeh">Add vehicle</button>'}
         </div>
         \${addFormHtml}
@@ -1479,9 +1556,9 @@ class EVChargeTrackerPanel extends HTMLElement {
     else if (this._tab === 'home') {
       const h = this._draftHome || d.home_zone;
       bodyHtml = \`<div class="card">
-        <strong style="display:block;margin-bottom:12px">Home geofence settings</strong>
+        <strong style="display:block;margin-bottom:14px">Home geofence settings</strong>
         <div class="form-grid">
-          <div><label>Home Assistant zone</label><select id="homeZoneEntity">\${this._entityOptions(['zone'], h.zone_entity_id)}</select></div>
+          \${this._pickerSlot('homeZoneEntity', 'Home Assistant zone', ['zone'], h.zone_entity_id)}
           <div><label>Display label</label><input id="homeLabel" type="text" value="\${this._esc(h.label)}" /></div>
           <div><label>Detection mode</label>
             <select id="homeMode">
@@ -1505,7 +1582,7 @@ class EVChargeTrackerPanel extends HTMLElement {
       </div>\`;
     }
 
-    // ---------------- TARIFFS (FULL EDITOR) ----------------
+    // ---------------- TARIFFS (SIMPLE, CUSTOM LABELS, NO FIXED TIER) ----------------
     else if (this._tab === 'tariffs') {
       const t = this._draftTariffs || d.tariffs;
       const currencyOpts = CURRENCIES.map(
@@ -1516,15 +1593,7 @@ class EVChargeTrackerPanel extends HTMLElement {
         .map(
           (w, i) => \`
           <tr>
-            <td><input class="cell-input" data-wi="\${i}" data-wk="name" type="text" value="\${this._esc(w.name)}" /></td>
-            <td>
-              <select class="cell-input" data-wi="\${i}" data-wk="tier">
-                <option value="super_off_peak" \${w.tier === 'super_off_peak' ? 'selected' : ''}>Super Off-Peak</option>
-                <option value="off_peak" \${w.tier === 'off_peak' ? 'selected' : ''}>Off-Peak</option>
-                <option value="mid_peak" \${w.tier === 'mid_peak' ? 'selected' : ''}>Mid-Peak</option>
-                <option value="peak" \${w.tier === 'peak' ? 'selected' : ''}>Peak</option>
-              </select>
-            </td>
+            <td><input class="cell-input" data-wi="\${i}" data-wk="name" type="text" placeholder="e.g. Off-Peak, Day" value="\${this._esc(w.name)}" /></td>
             <td>
               <select class="cell-input" data-wi="\${i}" data-wk="day_pattern">
                 <option value="all" \${w.day_pattern === 'all' ? 'selected' : ''}>All days</option>
@@ -1534,7 +1603,7 @@ class EVChargeTrackerPanel extends HTMLElement {
             </td>
             <td><input class="cell-input mono" data-wi="\${i}" data-wk="start_time" type="time" value="\${this._esc(w.start_time)}" /></td>
             <td>
-              <div style="display:flex;align-items:center;gap:4px">
+              <div style="display:flex;align-items:center;gap:6px">
                 <input class="cell-input mono" data-wi="\${i}" data-wk="end_time" type="time" value="\${this._esc(w.end_time)}" />
                 \${w.end_time < w.start_time ? '<span class="wrap-flag">+1d</span>' : ''}
               </div>
@@ -1558,7 +1627,7 @@ class EVChargeTrackerPanel extends HTMLElement {
             <div><label>Fallback rate (\${this._esc(t.currency_symbol)}/kWh)</label><input id="tariffFallback" type="number" step="0.005" min="0" value="\${t.fallback_price_per_kwh}" /></div>
             \${
               t.mode === 'sensor'
-                ? \`<div><label>Price sensor entity</label><select id="tariffSensor">\${this._entityOptions(['sensor'], t.dynamic_price_entity)}</select></div>\`
+                ? this._pickerSlot('tariffSensor', 'Dynamic price sensor entity', ['sensor'], t.dynamic_price_entity || '')
                 : ''
             }
           </div>
@@ -1575,8 +1644,7 @@ class EVChargeTrackerPanel extends HTMLElement {
           <table>
             <thead>
               <tr>
-                <th>Window</th>
-                <th>Tier</th>
+                <th>Label (custom name)</th>
                 <th>Days</th>
                 <th>Start</th>
                 <th>End</th>
@@ -1621,8 +1689,13 @@ class EVChargeTrackerPanel extends HTMLElement {
         .cell-input { padding: 6px 8px; font-size: 12px; min-width: 90px; }
         .num-input { text-align: right; width: 96px; }
         .mono { font-family: monospace; }
-        .wrap-flag { font-size: 10px; font-family: monospace; color: var(--accent-color, #0284c7); white-space: nowrap; }
-        button.primary { background: var(--accent-color, #0284c7); color: #fff; border: 0; padding: 8px 14px; border-radius: 6px; font-size: 13px; font-weight: 500; cursor: pointer; white-space: nowrap; }
+        .hint { font-size: 11px; color: var(--secondary-text-color, #64748b); margin-top: 4px; line-height: 1.35; }
+        .wrap-flag { font-size: 10px; font-family: monospace; color: var(--primary-color, #0284c7); white-space: nowrap; }
+        .picker-slot { min-width: 0; }
+        button.primary { background: #0f172a; color: #ffffff; border: 0; padding: 8px 14px; border-radius: 6px; font-size: 13px; font-weight: 500; cursor: pointer; white-space: nowrap; }
+        @media (prefers-color-scheme: dark) {
+          button.primary { background: #38bdf8; color: #0f172a; }
+        }
         button.secondary { background: transparent; color: inherit; border: 1px solid var(--divider-color, #cbd5e1); padding: 7px 12px; border-radius: 6px; font-size: 13px; cursor: pointer; white-space: nowrap; }
         button.danger { background: #dc2626; color: #fff; border: 0; padding: 7px 12px; border-radius: 6px; font-size: 12px; cursor: pointer; white-space: nowrap; }
         button.link-del { background: transparent; border: 0; color: #dc2626; cursor: pointer; font-size: 12px; white-space: nowrap; }
@@ -1635,6 +1708,7 @@ class EVChargeTrackerPanel extends HTMLElement {
       \${bodyHtml}
     \`;
 
+    this._mountPickers();
     this._bindEvents();
   }
 
@@ -1680,10 +1754,10 @@ class EVChargeTrackerPanel extends HTMLElement {
         }
         const vehicle = {
           name,
-          charging_state_entity: sr.getElementById('newVehStatus').value,
+          charging_state_entity: this._pickerValues['newVehStatus'] || '',
           charging_trigger_states: sr.getElementById('newVehTrigger').value,
-          battery_soc_entity: sr.getElementById('newVehSoc').value,
-          device_tracker_entity: sr.getElementById('newVehTracker').value,
+          battery_soc_entity: this._pickerValues['newVehSoc'] || '',
+          device_tracker_entity: this._pickerValues['newVehTracker'] || '',
           battery_capacity_kwh: Number(sr.getElementById('newVehCap').value) || 75,
           charging_efficiency_pct: Number(sr.getElementById('newVehEff').value) || 90,
           enabled: true,
@@ -1709,10 +1783,10 @@ class EVChargeTrackerPanel extends HTMLElement {
         const vehicle = {
           id,
           name: sr.getElementById('editVehName').value.trim() || 'My EV',
-          charging_state_entity: sr.getElementById('editVehStatus').value,
+          charging_state_entity: this._pickerValues['editVehStatus'] || '',
           charging_trigger_states: sr.getElementById('editVehTrigger').value,
-          battery_soc_entity: sr.getElementById('editVehSoc').value,
-          device_tracker_entity: sr.getElementById('editVehTracker').value,
+          battery_soc_entity: this._pickerValues['editVehSoc'] || '',
+          device_tracker_entity: this._pickerValues['editVehTracker'] || '',
           battery_capacity_kwh: Number(sr.getElementById('editVehCap').value) || 75,
           charging_efficiency_pct: Number(sr.getElementById('editVehEff').value) || 90,
           enabled: true,
@@ -1746,7 +1820,7 @@ class EVChargeTrackerPanel extends HTMLElement {
       saveHome.addEventListener('click', () => {
         const home_zone = {
           ...this._draftHome,
-          zone_entity_id: sr.getElementById('homeZoneEntity').value || 'zone.home',
+          zone_entity_id: this._pickerValues['homeZoneEntity'] || 'zone.home',
           label: sr.getElementById('homeLabel').value.trim() || 'Home',
           detection_mode: sr.getElementById('homeMode').value,
           radius_meters: Number(sr.getElementById('homeRadius').value) || 120,
@@ -1780,12 +1854,6 @@ class EVChargeTrackerPanel extends HTMLElement {
     if (tariffFallback) {
       tariffFallback.addEventListener('input', (e) => {
         this._draftTariffs.fallback_price_per_kwh = Number(e.target.value) || 0;
-      });
-    }
-    const tariffSensor = sr.getElementById('tariffSensor');
-    if (tariffSensor) {
-      tariffSensor.addEventListener('change', (e) => {
-        this._draftTariffs.dynamic_price_entity = e.target.value;
       });
     }
 
@@ -1827,6 +1895,9 @@ class EVChargeTrackerPanel extends HTMLElement {
     const saveTariffs = sr.getElementById('saveTariffsBtn');
     if (saveTariffs) {
       saveTariffs.addEventListener('click', () => {
+        if (this._draftTariffs.mode === 'sensor') {
+          this._draftTariffs.dynamic_price_entity = this._pickerValues['tariffSensor'] || '';
+        }
         this._callWs('ev_charge_tracker/save_config', { tariffs: this._draftTariffs }, 'Tariffs saved');
       });
     }
@@ -1920,7 +1991,7 @@ export async function downloadIntegrationZip(
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = 'ev_charge_tracker_v1.1.0.zip';
+  a.download = 'ev_charge_tracker_v1.2.0.zip';
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
