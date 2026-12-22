@@ -1,0 +1,6 @@
+{
+  "name": "EV Charge Tracker",
+  "description": "Home Assistant side-panel dashboard and custom integration generator for tracking EV charging sessions by vehicle state, home geofence, and time-of-day energy tariffs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
